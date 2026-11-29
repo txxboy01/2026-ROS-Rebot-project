@@ -4,3 +4,7 @@ __pycache__/
 .pytest_cache/
 logs/
 *.wav
+
+# 비밀 키, 음성 캐시
+.env
+cache/
