@@ -4,6 +4,7 @@
   음성 입력 스레드는 막히지 않아서 정지어를 계속 들을 수 있다.
 - 정지어는 큐를 거치지 않는다. 바로 robot.stop()을 부르고, 진행 중인 명령을 취소하고,
   아직 처리하지 않은 명령은 버린다 (설계서 7.2: 정지 경로는 STT·LLM과 분리).
+- interrupt가 있으면 정지 때 제일 먼저 부른다. 말하던 음성 안내(TTS)를 끊는 데 쓴다.
 """
 from __future__ import annotations
 
@@ -21,10 +22,12 @@ ReplyCallback = Callable[[AgentReply], None]
 
 class VoiceCommandRunner:
     def __init__(self, agent: CommandAgent, on_reply: ReplyCallback,
-                 on_event: Callable[[dict], None] | None = None):
+                 on_event: Callable[[dict], None] | None = None,
+                 interrupt: Callable[[], None] | None = None):
         self.agent = agent
         self.on_reply = on_reply
         self.on_event = on_event or (lambda e: None)
+        self.interrupt = interrupt
         self._queue: queue.Queue = queue.Queue()
         self._worker: threading.Thread | None = None
 
@@ -39,6 +42,11 @@ class VoiceCommandRunner:
 
     def stop(self) -> None:
         """정지어, 화면 정지 버튼 등에서 부른다."""
+        if self.interrupt is not None:
+            try:
+                self.interrupt()
+            except Exception:  # noqa: BLE001 - 안내 음성이 실패해도 로봇 정지는 반드시
+                log.exception("정지 중 음성 안내 끊기 실패")
         try:
             self.agent.robot.stop()
         finally:

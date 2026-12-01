@@ -5,6 +5,9 @@
     python -m app.agent --voice --ptt    Enter 누르고 말하고 Enter
     python -m app.agent --offline        LLM 없이 고정 명령어만
     python -m app.agent --no-camera      카메라 없는 로봇 프로필로 (도구 목록이 바뀜)
+    python -m app.agent --tts off        음성 안내 끄기 (기본 auto: 클로바 키 있으면 클로바, 없으면 Windows 음성)
+
+클로바 키와 Anthropic 키는 환경변수나 저장소 최상위 .env 파일에 넣는다 (.env.example 참고).
 
 키보드 모드 명령: /world 작업대 상태, /reset 대화 새로 시작, /stop 정지, /quit 끝내기
 """
@@ -21,7 +24,7 @@ from .events import EventLog
 from .persona import PERSONAS
 from .robot import MockRobot
 
-_SHOW = {"tool_call", "tool_result", "persona", "agent_error", "llm"}
+_SHOW = {"tool_call", "tool_result", "persona", "agent_error", "llm", "tts_start", "tts_fallback"}
 
 
 def show_reply(r: AgentReply) -> None:
@@ -45,12 +48,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--effort", choices=["low", "medium", "high"], help="생각 깊이 (기본 low)")
     p.add_argument("--log", default="logs/events.jsonl", help="이벤트 로그 파일")
     p.add_argument("-q", "--quiet", action="store_true", help="도구 호출 과정은 숨기고 답만 표시")
+    p.add_argument("--tts", default="auto", choices=["auto", "clova", "sapi", "off"], help="음성 안내 엔진")
+    p.add_argument("--speaker-device", help="스피커 이름 일부 또는 번호")
     args = p.parse_args(argv)
 
     for stream in (sys.stdin, sys.stdout, sys.stderr):   # Windows 한글 깨짐 방지
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    from app.tts import load_env_file
+
+    load_env_file()
 
     def echo(e: dict) -> None:
         if args.quiet or e["type"] not in _SHOW:
@@ -64,6 +72,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"   · LLM {e['latency_s']}s", flush=True)
         elif e["type"] == "persona":
             print(f"   · 페르소나: {e['name']}", flush=True)
+        elif e["type"] == "tts_start":
+            print(f"   · 음성 {e['engine']}/{e['voice']} {e['latency_s']}s", flush=True)
+        elif e["type"] == "tts_fallback":
+            print(f"   · 음성 대체({e['engine']}): {e['error']}", flush=True)
         # agent_error는 logging 경고로 이미 표시된다
 
     events = EventLog(args.log, echo=echo)
@@ -78,12 +90,36 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"가짜 작업대 ({'카메라 없음' if args.no_camera else '카메라 있음'}):\n{robot.describe()}")
     print("칸: 1번 칸, 2번 칸, 3번 칸\n")
-    if args.voice:
-        return run_voice(agent, events, args)
-    return run_text(agent, robot)
+    speaker = make_speaker(args, events)
+    try:
+        if args.voice:
+            return run_voice(agent, events, args, speaker)
+        return run_text(agent, robot, speaker)
+    finally:
+        if speaker is not None:
+            speaker.close()
 
 
-def run_text(agent: CommandAgent, robot: MockRobot) -> int:
+def make_speaker(args, events: EventLog):
+    """음성 안내. 음소거 연결(set_muted)은 음성 모드에서 마이크를 연 뒤에 한다."""
+    from app.tts import TTSConfig, TTSError, build_speaker
+
+    try:
+        speaker = build_speaker(TTSConfig(engine=args.tts, device=args.speaker_device), on_event=events)
+    except (TTSError, ValueError) as e:
+        print(f"음성 안내를 끕니다: {e}", flush=True)
+        return None
+    if speaker is not None:
+        speaker.start()
+    return speaker
+
+
+def speak(speaker, agent: CommandAgent, r: AgentReply) -> None:
+    if speaker is not None and r.text:
+        speaker.say(r.text, persona=agent.persona)
+
+
+def run_text(agent: CommandAgent, robot: MockRobot, speaker=None) -> int:
     print("명령을 입력하세요. /world /reset /stop /quit")
     while True:
         try:
@@ -103,21 +139,27 @@ def run_text(agent: CommandAgent, robot: MockRobot) -> int:
             print("대화를 새로 시작합니다.")
             continue
         if line == "/stop":
+            if speaker is not None:
+                speaker.stop()
             robot.stop()
             agent.cancel()
             continue
-        show_reply(agent.handle(line))
+        reply = agent.handle(line)
+        show_reply(reply)
+        speak(speaker, agent, reply)
 
 
-def run_voice(agent: CommandAgent, events: EventLog, args) -> int:
+def run_voice(agent: CommandAgent, events: EventLog, args, speaker=None) -> int:
     from app.audio import VoiceConfig, VoiceListener
 
     from .runner import VoiceCommandRunner
 
     def on_reply(r: AgentReply) -> None:
         show_reply(r)
+        speak(speaker, agent, r)
 
-    runner = VoiceCommandRunner(agent, on_reply=on_reply, on_event=events)
+    runner = VoiceCommandRunner(agent, on_reply=on_reply, on_event=events,
+                                interrupt=speaker.stop if speaker is not None else None)
 
     def heard(t) -> None:
         print(f"[들음] {t.text}  (신뢰도 {t.confidence:.2f})", flush=True)
@@ -132,6 +174,9 @@ def run_voice(agent: CommandAgent, events: EventLog, args) -> int:
         vcfg.audio.device = args.device
     print("음성 인식 모델 불러오는 중...", flush=True)
     listener = VoiceListener(on_transcript=heard, on_stop=stopped, cfg=vcfg, push_to_talk=args.ptt)
+    if speaker is not None:
+        # 로봇이 말하는 동안은 명령을 받지 않는다 (정지어는 계속 듣는다)
+        speaker.on_mute = listener.set_muted
     with runner:
         listener.start()
         try:

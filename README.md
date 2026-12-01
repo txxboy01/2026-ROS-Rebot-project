@@ -107,7 +107,7 @@ pytest -q
 인식된 문장을 Claude에 넘겨 로봇 도구 호출로 바꾸고, 로봇 제어 모듈에 실행을 맡긴다. LLM은 로봇을 직접 움직이지 않고 등록된 도구 중에서 고르기만 한다. 좌표는 만들지 않고 물체 id와 칸 이름으로만 지정한다.
 
 ```
-문장 → Claude(도구 선택) → RobotBackend.run(도구, 인자) → 결과 → Claude → 화면에 표시할 답
+문장 → Claude(도구 선택) → RobotBackend.run(도구, 인자) → 결과 → Claude → 답 (화면 표시 + 음성 안내)
 ```
 
 ### 준비
@@ -191,8 +191,17 @@ from app.agent import CommandAgent, EventLog, VoiceCommandRunner
 
 log = EventLog("logs/events.jsonl")
 agent = CommandAgent(robot, on_event=log)
-runner = VoiceCommandRunner(agent, on_reply=lambda r: show_on_screen(r.text, r.options), on_event=log)
-listener = VoiceListener(on_transcript=runner.on_transcript, on_stop=runner.on_stop)
+listener = VoiceListener(on_transcript=..., on_stop=...)   # 아래 runner와 연결
+speaker = build_speaker(TTSConfig(), on_mute=listener.set_muted, on_event=log)
+
+def on_reply(r):
+    show_on_screen(r.text, r.options)
+    speaker.say(r.text, persona=agent.persona)
+
+runner = VoiceCommandRunner(agent, on_reply=on_reply, on_event=log, interrupt=speaker.stop)
+listener.on_transcript, listener.on_stop = runner.on_transcript, runner.on_stop
+
+speaker.start()
 
 runner.start()
 listener.start()
@@ -201,7 +210,7 @@ runner.stop()      # 화면 정지 버튼도 같은 경로
 ```
 
 - 명령은 별도 스레드에서 하나씩 처리한다. LLM 응답을 기다리는 동안에도 음성 입력은 계속 정지어를 듣는다.
-- 정지어가 오면 LLM을 거치지 않고 바로 `robot.stop()`을 부르고, 진행 중인 명령의 남은 도구는 실행하지 않으며, 대기 중인 명령은 버린다.
+- 정지어가 오면 말하던 음성 안내를 끊고(`interrupt`), LLM을 거치지 않고 바로 `robot.stop()`을 부르고, 진행 중인 명령의 남은 도구는 실행하지 않으며, 대기 중인 명령은 버린다.
 - `AgentReply.status`: `done` 완료, `asked` 되물음(선택지는 `options`), `cancelled` 정지, `rejected` 다시 말해 달라고 함, `error`, `offline`.
 
 ### 설정 (`app/agent/config.py`)
@@ -229,6 +238,69 @@ python -m app.agent.eval --effort medium
 ```
 
 명령 목록은 `app/agent/eval_cases.json`(건네기 12, 되묻기 6, 옮기기 10, 정리 5, 복귀 3, 몸짓 4, 페르소나 4, 거절 6). 결과는 `logs/eval-<시각>.json`에 저장된다.
+
+## 음성 안내 모듈 (`app/tts`)
+
+명령 해석 결과(`AgentReply.text`)를 페르소나 목소리로 말한다. 기본은 네이버 클라우드 **CLOVA Voice Premium**이고, 키가 없거나 클로바가 실패하면 Windows 내장 한국어 음성(Microsoft Heami)으로 대신 말한다.
+
+```
+답 문장 → 다듬기(obj_3 같은 id 제거) → 문장별로 나눔(200자 제한) → 캐시 확인 → 클로바 wav → 스피커
+                                                                  └ 실패 시 Windows 음성
+```
+
+### 준비
+
+추가로 설치할 패키지는 없다 (`sounddevice`, `numpy`는 음성 입력 모듈과 같이 씀).
+
+1. 네이버 클라우드 콘솔 > AI·NAVER API > Application 등록에서 **CLOVA Voice**를 선택하고 Client ID / Client Secret을 받는다. 선택하지 않으면 429 오류가 난다.
+2. `.env.example`을 `.env`로 복사해 키를 채운다. `.env`는 git에 올라가지 않는다.
+
+```
+NCP_CLOVA_CLIENT_ID=...
+NCP_CLOVA_CLIENT_SECRET=...
+```
+
+### 바로 써 보기
+
+```bash
+python -m app.tts "빨간 블록 드렸습니다."                      # 툴메이트 목소리
+python -m app.tts --all "드라이버 드렸습니다."                 # 페르소나 목소리 전부 비교
+python -m app.tts --speaker nminsang --speed -1 "문장"        # 다른 화자 들어 보기
+python -m app.tts --engine sapi "문장"                       # 키 없이 Windows 음성
+python -m app.tts --devices                                  # 스피커 목록
+python -m app.tts --prewarm                                  # 고정 문구 미리 합성
+
+python -m app.agent --voice                                  # 음성 명령 + 음성 안내 (기본 --tts auto)
+python -m app.agent --voice --tts off                        # 음성 안내 끄기
+python -m app.agent --voice --speaker-device Jabra           # 스피커 지정
+```
+
+### 동작
+
+- `say()`는 바로 돌아오고 별도 스레드에서 말한다. 여러 답이 오면 차례로 말한다.
+- 말하는 동안 `on_mute(True)`로 음성 입력을 음소거한다. 로봇 자기 목소리를 명령으로 받지 않되, **정지어는 계속 듣는다**. 재생이 끝나고 `tail_s`(0.3초) 뒤에 음소거를 푼다 (스피커 잔향).
+- `stop()`은 말하던 것을 20 ms 안에 끊고 대기 중인 문장을 버린다. 정지어가 오면 `VoiceCommandRunner`가 로봇 정지보다 먼저 부른다.
+- 첫 문장을 재생하는 동안 다음 문장을 합성해서 첫 소리까지의 시간을 줄인다.
+- 한 번 합성한 문장은 `cache/tts/`에 저장한다. "멈췄습니다." 같은 고정 문구는 바로 나오고 API 비용도 줄어든다.
+- 클로바가 네트워크·서버·키 오류로 실패하면 Windows 음성으로 말하고 30초 동안은 클로바를 건너뛴다. 문장 문제(VS10 등)는 건너뛰지 않는다.
+- 이벤트: `tts_start`(엔진, 화자, 첫 소리까지 `latency_s`), `tts_end`(`interrupted`), `tts_fallback`, `tts_error`.
+
+### 페르소나별 목소리 (`app/tts/voices.py`, 초안)
+
+| 페르소나 | 화자 | 설정 |
+|---|---|---|
+| 툴메이트 | `vdonghyun` 동현(Pro) | 기본 |
+| 집사 | `vdaeseong` 대성(Pro) | 조금 느리게, 감정 중립 |
+| 츤데레 친구 | `vyuna` 유나(Pro) | 조금 빠르게, 기쁨 약하게 |
+| 겁 많은 고양이 | `vdain` 다인(Pro) | 느리게, 슬픔 약하게 |
+
+키를 받으면 `python -m app.tts --all`로 들어 보고 확정한다. 감정(`emotion`)은 nara, vara, vmikyung, vdain, vyuna, vgoeun, vdaeseong만 지원한다.
+
+### 알아둘 점
+
+- 스피커 소리가 마이크로 다시 들어가면 정지어 인식이 흔들린다. 에코 캔슬링 스피커폰(마이크+스피커 겸용)을 쓰면 가장 확실하다.
+- 명령 해석 프롬프트에 "답에 멈춰·정지·그만·스톱을 쓰지 않는다"를 넣었다. 로봇이 자기 말로 멈추는 것을 막기 위해서다.
+- Windows 음성은 PowerShell을 띄우므로 문장마다 1초쯤 걸린다. 시연은 클로바 기준으로 한다.
 
 ## 상태 화면 목업 (`mockup/index.html`)
 
