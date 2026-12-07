@@ -273,7 +273,12 @@ python -m app.tts --prewarm                                  # 고정 문구 미
 python -m app.agent --voice                                  # 음성 명령 + 음성 안내 (기본 --tts auto)
 python -m app.agent --voice --tts off                        # 음성 안내 끄기
 python -m app.agent --voice --speaker-device Jabra           # 스피커 지정
+python -m app.agent --voice --audio-device PowerConf         # 마이크와 스피커를 장치 하나로 (스피커폰)
 ```
+
+스피커폰(Anker PowerConf A3301)은 마이크와 스피커가 한 장치라서 `--audio-device` 하나로 둘 다 지정한다. 매번 쓰기 번거로우면 `.env`에 `AUDIO_DEVICE=PowerConf`를 넣는다. `--device`(마이크)나 `--speaker-device`(스피커)를 따로 주면 그쪽이 먼저다. 장치 번호는 마이크와 스피커에서 서로 달라서 이름으로만 받는다.
+
+블루투스로 연결하면 마이크를 쓰는 순간 통화 모드로 바뀌어 음질이 떨어진다. USB-C 케이블로 연결한다.
 
 ### 동작
 
