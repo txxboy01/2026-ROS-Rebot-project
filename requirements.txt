@@ -10,6 +10,10 @@ nvidia-cudnn-cu12>=9,<10; sys_platform == "win32" or sys_platform == "linux"
 # 명령 해석 (app/agent)
 anthropic>=2.12
 
+# 상태 화면 서버 (app/web)
+fastapi>=0.115
+uvicorn[standard]>=0.30
+
 # 음성 대화 (app/realtime, OpenAI Realtime API WebSocket)
 websockets>=13
 
