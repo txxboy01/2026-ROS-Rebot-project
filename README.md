@@ -33,6 +33,8 @@ python -m app.realtime --persona 집사
 python -m app.realtime --no-camera                # 카메라 없는 로봇 프로필 (도구 목록이 바뀜)
 python -m app.realtime --no-local-stop            # GPU 없는 컴퓨터. 정지어를 서버 인식으로만 잡아서 1초 이상 늦다
 python -m app.realtime --model gpt-realtime-2.1   # 큰 모델 (더 정확, 약 3~4배 비쌈)
+python -m app.realtime --voice cedar              # 다른 목소리
+python -m app.realtime.samples                    # 같은 문장을 목소리별로 녹음해 cache/voice_samples/에 저장 (비교용)
 ```
 
 ### 동작

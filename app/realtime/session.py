@@ -46,6 +46,13 @@ REALTIME_RULES = """음성 대화 규칙
 모든 도구 결과를 받은 뒤 한 번만 말한다.
 - 결과는 한 문장으로 말한다. "더 필요하면 말씀하세요" 같은 덧붙임, 다음 할 일 제안, 사용자 행동 안내는 하지 않는다."""
 
+# 시험에서 말투가 어눌하다는 의견이 있어 발음·억양을 따로 지시한다
+SPEAKING_STYLE = """목소리
+- 서울 표준어 억양의 한국어 원어민처럼 말한다. 외국인 억양, 번역투 억양을 쓰지 않는다.
+- 받침과 연음을 정확하게 발음하고, 문장 끝을 흐리지 않는다.
+- 또박또박하되 기계처럼 끊어 읽지 않는다. 일상 대화 속도로 자연스럽게 이어 말한다.
+- 숫자와 단위는 한국어로 읽는다(예: "2번 칸"은 "이 번 칸")."""
+
 STOPPED = "멈췄습니다."
 DISCONNECTED_MID_TASK = "작업 도중 연결이 끊겼어요. 로봇 상태를 확인해 주세요."
 
@@ -339,7 +346,8 @@ class RealtimeSession:
 
     def _instructions(self) -> str:
         caps = ", ".join(sorted(self.robot.capabilities)) or "없음"
-        return f"{RULES}\n\n{REALTIME_RULES}\n\n로봇 능력: {caps}\n\n{persona_prompt(self.persona)}"
+        style = "" if self.text_mode else f"{SPEAKING_STYLE}\n\n"
+        return f"{RULES}\n\n{REALTIME_RULES}\n\n{style}로봇 능력: {caps}\n\n{persona_prompt(self.persona)}"
 
     # ---- 마이크 → 서버 -----------------------------------------------------
     def _audio_loop(self) -> None:
