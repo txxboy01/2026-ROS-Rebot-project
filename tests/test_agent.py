@@ -295,3 +295,41 @@ def test_grade():
     asked = AgentReply("", "asked", [ToolCall("ask_clarification", {}, {})])
     assert grade({"expect": "none"}, asked)[0]
     assert grade({"expect": "ask_clarification"}, asked)[0]
+
+
+# ---- 장치 지정 ------------------------------------------------------------
+def _device_args(**kw):
+    base = {"device": None, "speaker_device": None, "audio_device": None}
+    base.update(kw)
+    return NS(**base)
+
+
+def test_audio_device_sets_mic_and_speaker():
+    from app.agent.__main__ import resolve_audio_devices
+
+    args = _device_args(audio_device="PowerConf")
+    resolve_audio_devices(args, env={})
+    assert (args.device, args.speaker_device) == ("PowerConf", "PowerConf")
+
+
+def test_audio_device_from_env_and_overrides():
+    from app.agent.__main__ import resolve_audio_devices
+
+    args = _device_args(device="BM-350")
+    resolve_audio_devices(args, env={"AUDIO_DEVICE": "PowerConf"})
+    assert (args.device, args.speaker_device) == ("BM-350", "PowerConf")
+
+    args = _device_args(audio_device="Jabra")       # 명령줄이 환경변수보다 먼저
+    resolve_audio_devices(args, env={"AUDIO_DEVICE": "PowerConf"})
+    assert args.device == "Jabra"
+
+    args = _device_args()
+    resolve_audio_devices(args, env={"AUDIO_DEVICE": "  "})   # 비워 두면 시스템 기본
+    assert (args.device, args.speaker_device) == (None, None)
+
+
+def test_audio_device_rejects_index():
+    from app.agent.__main__ import resolve_audio_devices
+
+    with pytest.raises(ValueError):
+        resolve_audio_devices(_device_args(audio_device="3"), env={})

@@ -6,6 +6,7 @@
     python -m app.agent --offline        LLM 없이 고정 명령어만
     python -m app.agent --no-camera      카메라 없는 로봇 프로필로 (도구 목록이 바뀜)
     python -m app.agent --tts off        음성 안내 끄기 (기본 auto: 클로바 키 있으면 클로바, 없으면 Windows 음성)
+    python -m app.agent --voice --audio-device PowerConf   마이크와 스피커를 장치 하나로 (스피커폰)
 
 클로바 키와 Anthropic 키는 환경변수나 저장소 최상위 .env 파일에 넣는다 (.env.example 참고).
 
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 import time
 
@@ -23,6 +25,8 @@ from .config import AgentConfig
 from .events import EventLog
 from .persona import PERSONAS
 from .robot import MockRobot
+
+ENV_AUDIO_DEVICE = "AUDIO_DEVICE"
 
 _SHOW = {"tool_call", "tool_result", "persona", "agent_error", "llm", "tts_start", "tts_fallback"}
 
@@ -34,6 +38,22 @@ def show_reply(r: AgentReply) -> None:
     print(f"[{tag}] {r.text}", flush=True)
     for i, o in enumerate(r.options, 1):
         print(f"   {i}) {o}", flush=True)
+
+
+def resolve_audio_devices(args, env=os.environ) -> None:
+    """마이크(args.device)와 스피커(args.speaker_device)를 정한다.
+
+    우선순위: --device / --speaker-device > --audio-device > 환경변수 AUDIO_DEVICE > 시스템 기본.
+    스피커폰처럼 마이크와 스피커가 한 장치이면 --audio-device(또는 AUDIO_DEVICE) 하나로 둘 다 잡는다.
+    Windows에서 같은 장치라도 입력과 출력의 번호가 다르므로 공통 장치는 이름으로만 받는다.
+    """
+    common = (args.audio_device or env.get(ENV_AUDIO_DEVICE) or "").strip() or None
+    if common is None:
+        return
+    if common.isdigit():
+        raise ValueError("--audio-device는 장치 이름 일부로 지정하세요 (같은 번호라도 마이크와 스피커에서는 서로 다른 장치를 가리킵니다)")
+    args.device = args.device or common
+    args.speaker_device = args.speaker_device or common
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -50,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-q", "--quiet", action="store_true", help="도구 호출 과정은 숨기고 답만 표시")
     p.add_argument("--tts", default="auto", choices=["auto", "clova", "sapi", "off"], help="음성 안내 엔진")
     p.add_argument("--speaker-device", help="스피커 이름 일부 또는 번호")
+    p.add_argument("--audio-device", help="마이크와 스피커를 같은 장치로 (이름 일부, 예: PowerConf). "
+                                         "기본값은 환경변수 AUDIO_DEVICE")
     args = p.parse_args(argv)
 
     for stream in (sys.stdin, sys.stdout, sys.stderr):   # Windows 한글 깨짐 방지
@@ -59,6 +81,12 @@ def main(argv: list[str] | None = None) -> int:
     from app.tts import load_env_file
 
     load_env_file()
+    try:
+        resolve_audio_devices(args)
+    except ValueError as e:
+        p.error(str(e))
+    if args.device or args.speaker_device:
+        print(f"마이크: {args.device or '시스템 기본'} / 스피커: {args.speaker_device or '시스템 기본'}")
 
     def echo(e: dict) -> None:
         if args.quiet or e["type"] not in _SHOW:
