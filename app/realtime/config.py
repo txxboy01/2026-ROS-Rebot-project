@@ -31,9 +31,13 @@ class RealtimeConfig:
     language: str = "ko"
     transcribe_prompt: str = "작업대 위의 빨간 블록, 파란 블록, 드라이버를 다루는 로봇팔과의 대화입니다."
 
-    # 말이 끝났는지는 서버가 판단한다 (server_vad: 소리 크기 + 침묵 시간)
-    turn_detection: str = "server_vad"       # server_vad | semantic_vad
-    vad_threshold: float = 0.5
+    # 말이 끝났는지는 서버가 판단한다.
+    # semantic_vad: 문장이 끝났는지를 본다. server_vad: 침묵 시간만 본다.
+    # 실측(2026-12-08): "파란 블록을 … 3번 칸에 놔 줘"(0.9초 쉼)를 server_vad는 둘로 잘라
+    # 앞부분만 듣고 블록을 건네 버렸고, semantic_vad는 한 문장으로 받아 3번 칸에 놓았다.
+    # 쉬지 않고 말한 명령의 첫 응답 시간은 둘 다 약 1초로 같았다.
+    turn_detection: str = "semantic_vad"     # semantic_vad | server_vad
+    vad_threshold: float = 0.5               # 이하 셋은 server_vad일 때만 씀
     silence_ms: int = 500
     prefix_padding_ms: int = 300
     # 스피커폰처럼 마이크가 입에서 떨어져 있으면 far_field, 헤드셋이면 near_field. None이면 끔

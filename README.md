@@ -39,7 +39,7 @@ python -m app.realtime.samples                    # 같은 문장을 목소리�
 
 ### 동작
 
-- 말이 끝났는지는 서버가 판단(`server_vad`, 0.5초 침묵)하고 바로 답을 만든다.
+- 말이 끝났는지는 서버가 문장 단위로 판단(`semantic_vad`)하고 바로 답을 만든다. 침묵 시간만 보는 `server_vad`는 "파란 블록을 … 3번 칸에 놔 줘"처럼 중간에 쉬면 앞부분만 듣고 블록을 건네 버렸다(실측).
 - **반이중**: 로봇이 말하는 동안(+0.3초)은 마이크 소리를 서버에 보내지 않는다. 로봇 목소리를 명령으로 받지 않기 위해서다. 로봇 말을 끊으려면 정지어를 쓴다(로컬에서 계속 듣고 있음).
 - 도구는 별도 스레드에서 하나씩 실행한다. 로봇이 움직이는 동안에도 정지어와 서버 이벤트를 계속 받는다. 발화 한 번에 도구 호출은 5번까지.
 - 정지어가 들리면: 스피커 소리 버림 → `robot.stop()` → 남은 도구 건너뜀 → 서버 응답 취소, 말하던 위치까지만 들은 것으로 서버에 알림 → "멈췄습니다."를 Windows 음성으로. 이후 1.5초 동안 시작된 응답은 취소한다("멈춰"라는 말 자체가 새 명령이 되지 않게).
@@ -56,7 +56,8 @@ python -m app.realtime.samples                    # 같은 문장을 목소리�
 | `voice` | `marin` | `cedar`, `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse` |
 | `transcribe_model` | `gpt-transcribe` | 사용자 말을 글자로도 받음(화면, 로그). `None`이면 끔 |
 | `noise_reduction` | `far_field` | 스피커폰처럼 마이크가 멀면 far_field, 헤드셋이면 near_field |
-| `silence_ms` | 500 | 이만큼 조용하면 말이 끝난 것으로 봄 |
+| `turn_detection` | `semantic_vad` | 말 끝 판단. `server_vad`는 침묵 시간만 봄 |
+| `silence_ms` | 500 | (`server_vad`일 때) 이만큼 조용하면 말이 끝난 것으로 봄 |
 | `stop_hold_s` | 1.5 | 정지 직후 마이크를 막고 새 응답을 취소하는 시간 |
 | `max_tool_calls` | 5 | 발화 한 번에 도구 호출 상한 |
 
