@@ -10,5 +10,8 @@ nvidia-cudnn-cu12>=9,<10; sys_platform == "win32" or sys_platform == "linux"
 # 명령 해석 (app/agent)
 anthropic>=2.12
 
+# 로봇 제어 (app/robot). torch를 끌고 오므로 conda 환경을 권장 (app/robot/README.md)
+lerobot[core_scripts,feetech]==0.6.1
+
 # 시험
 pytest>=8
