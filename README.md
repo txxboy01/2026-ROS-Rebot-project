@@ -1,5 +1,70 @@
 # 2026-ROS-Rebot-project
 
+## 음성 대화 모듈 (`app/realtime`) — 기본 실행 경로
+
+OpenAI **Realtime API**(`gpt-realtime-2.1-mini`) 세션 하나가 듣기, 명령 해석(도구 호출), 말하기를 모두 한다. 정지어는 네트워크와 상관없이 로컬 Whisper(`app/audio`)가 따로 듣는다.
+
+```
+마이크 ─┬─ 24 kHz ─→ Realtime 세션 ─→ 도구 호출 → RobotBackend.run() → 결과 → 세션 ─→ 응답 음성 → 스피커
+        └─ 로컬 Whisper ─→ 정지어 → 소리 끊기 + robot.stop() + 응답 취소 + "멈췄습니다."(Windows 음성)
+```
+
+왜 이 구조인가
+
+- OpenAI의 기존 TTS(`/v1/audio/speech`의 `tts-1`, `gpt-4o-mini-tts`)는 **2027-01-06에 종료**되고, 후속이 `gpt-realtime-2.1-mini`다. 시연이 그 뒤라서 처음부터 Realtime으로 만든다.
+- 말 → 글자 → LLM → 글자 → 음성을 거치지 않고 한 세션에서 처리하므로 응답이 빠르다.
+- 도구 정의(`app/agent/tools.py`), 로봇 경계(`RobotBackend`), 페르소나, 이벤트 로그 형식은 명령 해석 모듈과 같은 것을 쓴다. 로봇 제어 모듈은 바뀌는 것이 없다.
+- 정지는 서버를 거치지 않는다. 정지어 감지와 `robot.stop()`은 로컬에서 바로 일어나고, 서버 응답 취소는 그 다음이다.
+
+### 준비
+
+```bash
+pip install -r requirements.txt
+copy .env.example .env      # OPENAI_API_KEY= 에 키를 넣는다. .env는 git에 올라가지 않는다
+```
+
+### 바로 써 보기
+
+```bash
+python -m app.realtime --text                     # 키보드로 명령, 글자로 답 (마이크·스피커 없이 개발, 가장 쌈)
+python -m app.realtime                            # 말로 명령, 말로 답
+python -m app.realtime --audio-device PowerConf   # 스피커폰 하나로 마이크+스피커 (.env의 AUDIO_DEVICE와 같음)
+python -m app.realtime --persona 집사
+python -m app.realtime --no-camera                # 카메라 없는 로봇 프로필 (도구 목록이 바뀜)
+python -m app.realtime --no-local-stop            # GPU 없는 컴퓨터. 정지어를 서버 인식으로만 잡아서 1초 이상 늦다
+python -m app.realtime --model gpt-realtime-2.1   # 큰 모델 (더 정확, 약 3~4배 비쌈)
+python -m app.realtime --voice cedar              # 다른 목소리
+python -m app.realtime.samples                    # 같은 문장을 목소리별로 녹음해 cache/voice_samples/에 저장 (비교용)
+```
+
+### 동작
+
+- 말이 끝났는지는 서버가 문장 단위로 판단(`semantic_vad`)하고 바로 답을 만든다. 침묵 시간만 보는 `server_vad`는 "파란 블록을 … 3번 칸에 놔 줘"처럼 중간에 쉬면 앞부분만 듣고 블록을 건네 버렸다(실측).
+- **반이중**: 로봇이 말하는 동안(+0.3초)은 마이크 소리를 서버에 보내지 않는다. 로봇 목소리를 명령으로 받지 않기 위해서다. 로봇 말을 끊으려면 정지어를 쓴다(로컬에서 계속 듣고 있음).
+- 도구는 별도 스레드에서 하나씩 실행한다. 로봇이 움직이는 동안에도 정지어와 서버 이벤트를 계속 받는다. 발화 한 번에 도구 호출은 5번까지.
+- 정지어가 들리면: 스피커 소리 버림 → `robot.stop()` → 남은 도구 건너뜀 → 서버 응답 취소, 말하던 위치까지만 들은 것으로 서버에 알림 → "멈췄습니다."를 Windows 음성으로. 이후 1.5초 동안 시작된 응답은 취소한다("멈춰"라는 말 자체가 새 명령이 되지 않게).
+- 서버 쪽 인식 결과에 정지어가 있어도 멈춘다(로컬 감지가 놓쳤을 때의 보조 경로).
+- 연결이 끊기면 자동으로 다시 연결한다(세션은 최대 60분이라 시연 중에도 한 번은 일어날 수 있다). 다시 연결하면 대화 기억은 새로 시작한다. 연결이 없는 동안 로컬 Whisper 인식 결과는 고정 명령어 모드로 처리한다.
+- 목소리는 세션 중에 바꿀 수 없어서(첫 소리 이후 고정) 페르소나는 말투(지시문)로만 바꾼다. 기본 목소리는 OpenAI 권장 `marin`.
+- 이벤트: 명령 해석 모듈과 같은 `stt`, `tool_call`, `tool_result`, `agent_reply`, `estop`, `persona`에 더해 `realtime_connected`, `realtime_disconnected`, `realtime_error`, `first_output`(말이 끝난 뒤 첫 응답 소리까지 걸린 시간, 설계서 NFR-01), `llm`(토큰 사용량), `question`.
+
+### 설정 (`app/realtime/config.py`)
+
+| 항목 | 기본값 | 설명 |
+|---|---|---|
+| `model` | `gpt-realtime-2.1-mini` | 2026-12 기준 오디오 입력 $10 / 출력 $20 (100만 토큰당) |
+| `voice` | `marin` | `cedar`, `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse` |
+| `transcribe_model` | `gpt-transcribe` | 사용자 말을 글자로도 받음(화면, 로그). `None`이면 끔 |
+| `noise_reduction` | `far_field` | 스피커폰처럼 마이크가 멀면 far_field, 헤드셋이면 near_field |
+| `turn_detection` | `semantic_vad` | 말 끝 판단. `server_vad`는 침묵 시간만 봄 |
+| `silence_ms` | 500 | (`server_vad`일 때) 이만큼 조용하면 말이 끝난 것으로 봄 |
+| `stop_hold_s` | 1.5 | 정지 직후 마이크를 막고 새 응답을 취소하는 시간 |
+| `max_tool_calls` | 5 | 발화 한 번에 도구 호출 상한 |
+
+### 시험
+
+`tests/test_realtime.py`는 서버 대신 가짜 연결로 돈다(도구 호출 흐름, 되묻기, 페르소나, 정지, 반이중, 끊겼을 때 고정 명령어). 실제 서버와 맞춰 보려면 `python -m app.realtime --text`로 확인한다.
+
 ## 음성 입력 모듈 (`app/audio`)
 
 마이크 소리를 받아 발화 구간을 자르고, 한국어 텍스트로 바꿔 넘겨준다. 정지어("멈춰", "정지", "스톱", "그만")는 따로 감지해서 말이 끝나기 전에도 알린다.
@@ -306,6 +371,40 @@ python -m app.agent --voice --audio-device PowerConf         # 마이크와 스�
 - 스피커 소리가 마이크로 다시 들어가면 정지어 인식이 흔들린다. 에코 캔슬링 스피커폰(마이크+스피커 겸용)을 쓰면 가장 확실하다.
 - 명령 해석 프롬프트에 "답에 멈춰·정지·그만·스톱을 쓰지 않는다"를 넣었다. 로봇이 자기 말로 멈추는 것을 막기 위해서다.
 - Windows 음성은 PowerShell을 띄우므로 문장마다 1초쯤 걸린다. 시연은 클로바 기준으로 한다.
+
+## 상태 화면 서버 (`app/web`)
+
+음성 입력·명령 해석·음성 안내를 그대로 돌리면서, 그 이벤트를 브라우저 화면으로 보내고 화면 조작(입력창 명령, 되묻기 선택지, 정지 버튼, 페르소나, 카메라 분리)을 받아 넘긴다. 화면은 `app/web/static/index.html` 한 파일이다.
+
+```
+마이크 → app/audio ─┐                       ┌→ 스피커 (app/tts)
+                    ├→ VoiceCommandRunner → CommandAgent → RobotBackend
+화면 입력창 ────────┘          │ 이벤트 (logs/events.jsonl과 같은 형식)
+                               └→ FastAPI WebSocket /ws/events → 브라우저
+```
+
+```bash
+python -m app.web                          # 화면 입력만 (마이크 안 씀)
+python -m app.web --voice                  # 마이크 명령 + 화면
+python -m app.web --voice --ptt            # 화면의 마이크 버튼을 누르는 동안만 듣기
+python -m app.web --voice --audio-device PowerConf --open
+python -m app.web --offline --tts off      # API 키 없이 화면만 확인
+```
+
+브라우저에서 `http://localhost:8000`을 연다. 서버 없이 `index.html`을 파일로 열면 브라우저 안의 시뮬레이터로 돈다.
+
+- 정지: 정지어, 화면 정지 버튼, Space 두 번, 입력창의 "멈춰" 모두 `runner.stop()`으로 간다. 정지 뒤에는 "해제하고 재점검"을 누르기 전까지 명령을 받지 않는다.
+- 새로고침하거나 다른 PC에서 열어도 최근 이벤트 300개를 다시 받아 같은 화면이 된다. 다른 PC에서 보려면 `--host 0.0.0.0`.
+- 화면 전용 이벤트: `snapshot`(연결 직후), `state`(처리 단계), `world`(물체 목록), `joints`(집게 위치), `speech_start`/`speech_end`. 형식은 `app/web/server.py` 맨 위에 있다.
+
+로봇 제어 모듈과 맞출 부분 (없으면 지금처럼 동작):
+
+| 메서드 | 돌려줄 것 | 쓰는 곳 |
+|---|---|---|
+| `world()` | `[{"id", "name", "kind", "color", "x", "y", "slot"}]` (mm, x 앞쪽, y 왼쪽) | 작업대 그림. 없으면 `MockRobot.objects`로 그린다 |
+| `self_check()` | `{"ok": True, "joints": 6}` | 정지 해제 후 재점검 |
+
+관절 값은 아직 도구 인자로 짐작한 위치다. 로봇 모듈이 실제 관절값을 주면 `joints` 이벤트로 바꾼다.
 
 ## 상태 화면 목업 (`mockup/index.html`)
 
