@@ -300,3 +300,16 @@ def test_gated_headset_idle_is_not_speech():
 def test_gated_headset_pauses_split_utterances():
     sig = np.concatenate([gated_room(1.5, 1), tone(1.0, 0.05), gated_room(1.0, 2), tone(1.0, 0.05), gated_room(1.5, 3)])
     assert len(run_segmenter(sig)) == 2
+
+
+def test_pick_device_prefers_usb_over_bluetooth():
+    from app.audio.mic import pick_device
+
+    devices = [
+        {"index": 5, "name": "헤드폰(Anker PowerConf)"},
+        {"index": 6, "name": "SAMSUNG(NVIDIA High Definition"},
+        {"index": 7, "name": "스피커(PowerConf)"},
+    ]
+    assert pick_device("PowerConf", devices) == 7
+    assert pick_device("Anker", devices) == 5  # 블루투스뿐이면 그대로 쓴다
+    assert pick_device("없는장치", devices) is None
