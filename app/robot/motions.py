@@ -123,23 +123,33 @@ def move_to(follower: Follower, target: Frame, seconds: float, fps: int,
 
 def play(follower: Follower, motion: Motion, speed: float = 1.0,
          stop: threading.Event | None = None, approach_s: float = 1.5,
-         max_step_deg: float = 4.0) -> bool:
+         max_step_deg: float = 4.0, grip_min: float | None = None) -> bool:
     """기록된 궤적을 재생한다. 정지 이벤트가 켜지면 그 자리에서 멈추고 False를 돌려준다.
 
     - 먼저 현재 자세에서 첫 프레임까지 approach_s 동안 천천히 이동 (급출발 방지)
     - speed < 1이면 느리게, > 1이면 빠르게. 프레임 사이를 보간해서 어느 속도든 부드럽다
     - max_step_deg: 한 주기에 어느 관절도 이보다 많이 움직이지 않도록 속도를 자동으로 낮춘다
+    - grip_min: 집게를 이 값보다 더 닫지 않는다 (공구를 쥔 채 끝까지 밀면 서보 과부하)
     """
     if not motion.frames:
         return True
-    if not move_to(follower, motion.frames[0], approach_s, motion.fps, stop, motion.joints):
+    gi = motion.joints.index("gripper") if "gripper" in motion.joints else None
+
+    def clamp(f: Frame) -> Frame:
+        if grip_min is None or gi is None or f[gi] >= grip_min:
+            return f
+        f = list(f)
+        f[gi] = grip_min
+        return f
+
+    if not move_to(follower, clamp(motion.frames[0]), approach_s, motion.fps, stop, motion.joints):
         return False
     period = 1.0 / motion.fps
     n = len(motion.frames)
 
     def sample(p: float) -> Frame:
         i = int(p)
-        return _lerp(motion.frames[i], motion.frames[min(i + 1, n - 1)], p - i)
+        return clamp(_lerp(motion.frames[i], motion.frames[min(i + 1, n - 1)], p - i))
 
     pos = 0.0                      # 궤적 위의 위치 (프레임 단위, 실수)
     last = motion.frames[0]
@@ -157,7 +167,7 @@ def play(follower: Follower, motion: Motion, speed: float = 1.0,
         follower.send_action(motion.to_action(frame))
         last, pos = frame, nxt
         time.sleep(period)
-    follower.send_action(motion.to_action(motion.frames[-1]))
+    follower.send_action(motion.to_action(clamp(motion.frames[-1])))
     return True
 
 

@@ -8,6 +8,7 @@ import pytest
 
 from app.robot import JOINTS, Motion, RobotConfig, So101Robot, play, record, required_motions
 from app.robot.motions import _lerp
+from app.robot.poses import GRIP_CLOSED, GRIP_OPEN, JointController, Poses
 
 
 class FakeFollower:
@@ -112,8 +113,8 @@ def test_lerp():
 
 @pytest.fixture
 def robot(tmp_path):
-    cfg = RobotConfig(motions_dir=tmp_path, approach_s=0.0, slots=3)
-    for name in required_motions(3):
+    cfg = RobotConfig(motions_dir=tmp_path, approach_s=0.0, slots=3, mode="replay")
+    for name in required_motions(3, "replay"):
         motion(name, [[0] * 6, [1] * 6], fps=1000).save(tmp_path)
     r = So101Robot(cfg, follower=FakeFollower())
     r.connect()
@@ -146,14 +147,14 @@ def test_pick_from_slot_handover_and_place(robot):
 
 
 def test_missing_motion_file_reports_name(tmp_path):
-    r = So101Robot(RobotConfig(motions_dir=tmp_path), follower=FakeFollower())
+    r = So101Robot(RobotConfig(motions_dir=tmp_path, mode="replay"), follower=FakeFollower())
     r.connect()
     res = r.run("go_home", {})
     assert res["ok"] is False and "home" in res["message"]
 
 
 def test_stop_from_other_thread_interrupts_run(tmp_path):
-    cfg = RobotConfig(motions_dir=tmp_path, approach_s=0.0)
+    cfg = RobotConfig(motions_dir=tmp_path, approach_s=0.0, mode="replay")
     motion("home", [[i] * 6 for i in range(300)], fps=100).save(tmp_path)
     follower = FakeFollower()
     r = So101Robot(cfg, follower=follower)
@@ -176,3 +177,64 @@ def test_close_disconnects(robot):
     f = robot._follower
     robot.close()
     assert f.disconnected
+
+
+# ---- 집게 보호 / joint 모드 ---------------------------------------------------
+
+def test_play_clamps_gripper():
+    follower = FakeFollower()
+    m = motion("g", [[0, 0, 0, 0, 0, 30], [0, 0, 0, 0, 0, 0]])
+    play(follower, m, approach_s=0.0, max_step_deg=100, grip_min=4.0)
+    assert min(a["gripper.pos"] for a in follower.sent) >= 4.0
+
+
+def fast_poses():
+    return Poses(t_travel=0.02, t_descend=0.02, t_grip=0.02, settle=0.0)
+
+
+def test_joint_pick_sequence_ends_lifted_and_closed():
+    f = FakeFollower()
+    jc = JointController(f, fast_poses(), fps=100)
+    assert jc.pick(1)
+    assert f.pos["gripper.pos"] == GRIP_CLOSED
+    assert abs(f.pos["shoulder_lift.pos"] - jc.p.slot_above[1][1]) < 1e-6
+    grips = [a["gripper.pos"] for a in f.sent]
+    assert GRIP_OPEN in grips and grips.index(GRIP_OPEN) < len(grips) - 1   # 열었다가 닫음
+
+
+def test_joint_handover_opens_gripper():
+    f = FakeFollower()
+    jc = JointController(f, fast_poses(), fps=100)
+    assert jc.handover()
+    assert f.pos["gripper.pos"] == GRIP_OPEN
+    assert abs(f.pos["shoulder_pan.pos"] - jc.p.handover_above[0]) < 1e-6
+
+
+def test_joint_mode_pick_from_slot_no_motion_files(tmp_path):
+    r = So101Robot(RobotConfig(motions_dir=tmp_path, approach_s=0.0, mode="joint"),
+                   follower=FakeFollower(), poses=fast_poses())
+    r.connect()
+    res = r.run("pick_from_slot", {"slot": 2, "place": "3번 칸"})
+    assert res["ok"] and "3번 칸" in res["message"]
+    assert r.run("go_home", {})["ok"]
+    assert r.run("pick_from_slot", {"slot": 9, "place": "사용자"})["ok"] is False
+    # 몸짓은 여전히 기록 파일이 필요
+    res = r.run("gesture", {"name": "wave"})
+    assert res["ok"] is False and "gesture_wave" in res["message"]
+
+
+def test_joint_mode_stop_interrupts(tmp_path):
+    f = FakeFollower()
+    r = So101Robot(RobotConfig(motions_dir=tmp_path, approach_s=0.0, mode="joint"),
+                   follower=f, poses=Poses(t_travel=2.0, t_descend=2.0))
+    r.connect()
+    threading.Timer(0.05, r.stop).start()
+    t0 = time.monotonic()
+    res = r.run("pick_from_slot", {"slot": 1, "place": "사용자"})
+    assert res["ok"] is False and "정지" in res["message"]
+    assert time.monotonic() - t0 < 1.5
+
+
+def test_required_motions_by_mode():
+    assert required_motions(3, "joint") == [f"gesture_{g}" for g in ("greet", "nod", "shake_head", "wave")]
+    assert "pick_slot3" in required_motions(3, "replay")

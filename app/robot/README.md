@@ -1,12 +1,29 @@
 ## 로봇 제어 모듈 (`app/robot`)
 
-SO-101 팔로워 암을 움직인다. 명령 모듈(`app/agent`)이 고른 도구를 `RobotBackend.run()`으로 받아, **리더 암으로 미리 기록해 둔 관절 궤적을 재생**하는 방식이다. 모델 학습 없이 공구·거치대 위치를 고정해 두고 같은 동작을 반복한다.
+SO-101 팔로워 암을 움직인다. 명령 모듈(`app/agent`)이 고른 도구를 `RobotBackend.run()`으로 받아 실행한다.
 
 ```
 명령 모듈 → So101Robot.run("pick_from_slot", {slot: 2, place: "사용자"})
-         → motions/pick_slot2.json → handover.json → home.json 차례로 재생
+         → pick(2) → handover() → home()        (관절 각도 자세표 조합)
          → {"ok": True, "message": "2번 칸의 물체를 사용자에게 건넸습니다"}
 ```
+
+동작 방식은 두 가지이고 `--mode` 또는 `ROBOT_MODE`로 고른다.
+
+| 방식 | 동작을 만드는 법 | 쓰임 |
+|---|---|---|
+| **joint** (기본) | 핵심 자세를 관절 각도 숫자로 적고(`poses.py`) 보간 이동으로 조합. `pick(slot)` 하나가 모든 칸을 처리 | pick / place / handover / home |
+| replay | 리더 암으로 시연한 궤적을 json으로 기록해 재생 (`motions/`) | 몸짓(greet/nod/wave…), joint 모드의 대체 |
+
+둘 다 공구 거치대와 건네기 패드 위치가 고정돼 있어야 한다. 카메라로 위치를 찾는 기능(`vision.top`)은 다음 단계.
+
+### 자세표 만들기·고치기 (joint 모드)
+
+```bash
+python -m app.robot --pose --follower-port COM4     # 토크가 꺼진다. 팔을 손으로 옮기면 관절값이 1초마다 찍힌다
+```
+원하는 자세(칸 위 공중, 내려가 쥐는 위치, 건네기 패드)에 두고 찍힌 리스트를 `app/robot/poses.py`의 `Poses`에 넣는다.
+거치대가 밀리면 그 칸 숫자만 다시 잰다. 집게는 `GRIP_CLOSED`(기본 4)보다 더 닫지 않는다 — 0까지 밀면 공구를 쥔 채 서보가 과부하로 멈춘다.
 
 ### 설치
 
@@ -44,9 +61,13 @@ lerobot-calibrate --teleop.type=so101_leader  --teleop.port=COM3 --teleop.id=lea
 python -m app.robot --ports                       # 포트 확인
 python -m app.robot --teleop                      # 리더로 팔로워 움직여 보기 (캘리브레이션 확인용)
 python -m app.robot --status                      # 어떤 동작이 기록됐고 뭐가 남았는지
-python -m app.robot --record home                 # 동작 기록: Enter 시작 → 시연 → Enter 끝
-python -m app.robot --play home --speed 0.7       # 재생 확인. 멈추려면 Enter
+python -m app.robot --pose                        # 자세표용 관절값 읽기 (토크 꺼짐)
+python -m app.robot --home                        # 대기 자세로
+python -m app.robot --pick 1                      # 1번 칸 집어서 건네기 (joint)
+python -m app.robot --record gesture_wave         # 몸짓 기록: Enter 시작 → 시연 → Enter 끝 (명령 뒤에 다른 글자 붙이지 않기)
+python -m app.robot --play gesture_wave --speed 0.7
 python -m app.robot --tool pick_from_slot slot=1 place=사용자     # 도구 단위 시험
+python -m app.robot --tool pick_from_slot slot=1 place=사용자 --mode replay   # 기록 재생 방식으로
 python -m app.robot --chat                        # 키보드 명령 → Claude → 실제 로봇
 ```
 
@@ -74,6 +95,8 @@ robot.close()
 
 ### 안전
 
+- 동작이 끝나도 팔은 토크를 유지한 채 그 자리에 멈춘다 (떨어지지 않음). `--release`로 힘을 뺀다.
+- 집게 닫힘 한계 `GRIP_CLOSED`: 기록 재생에서도 이 값 아래로는 닫지 않는다 (과부하 방지).
 - 재생 시작 전 현재 자세에서 첫 프레임까지 1.5초 동안 보간 이동 (급출발 방지).
 - 한 주기에 어느 관절도 `max_step_deg`(기본 4도)보다 많이 움직이지 않도록 자동으로 느려진다.
 - 음성 "멈춰"와 화면 정지 버튼은 `stop()`으로 들어온다. **물리 비상정지 스위치는 별도**이고, 소프트웨어 정지는 보조 수단이다.
@@ -82,7 +105,7 @@ robot.close()
 ### 시험
 
 ```bash
-pytest tests/test_robot.py -q     # 모터 없이 가짜 팔로워로: 기록·재생·보간·속도 제한·정지·도구 매핑
+pytest tests/test_robot.py -q     # 모터 없이 가짜 팔로워로: 기록·재생·보간·속도 제한·정지·집게 한계·joint 동작·도구 매핑
 ```
 
 ### 알아둘 점

@@ -34,3 +34,5 @@ class RobotConfig:
     approach_s: float = 1.5
 
     slots: int = 3                # 공구 거치대 칸 수. app/agent/tools.py의 slot enum과 같아야 한다
+    # "joint": 관절 각도 자세표(poses.py) 조합 (기본)  /  "replay": 기록한 궤적(motions/*.json) 재생
+    mode: str = field(default_factory=lambda: os.environ.get("ROBOT_MODE", "joint"))
