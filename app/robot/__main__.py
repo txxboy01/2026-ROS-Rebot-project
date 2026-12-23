@@ -7,7 +7,9 @@
     python -m app.robot --record gesture_wave        리더로 시연 → motions/gesture_wave.json 저장
     python -m app.robot --play gesture_wave --speed 0.7
     python -m app.robot --home                       대기 자세로
-    python -m app.robot --pick 1                     1번 칸 집기 (관절 각도 방식)
+    python -m app.robot --pick 1                     1번 칸 집어 건네기 (자세표)
+    python -m app.robot --goto 250 0 60              손끝을 (x y z) mm 로 직선 이동 (역기구학). --pitch 90 --roll 0
+    python -m app.robot --fk-check                   팔을 수평으로 뻗은 뒤 실행: X≈390 Z≈226 이면 기구학 모델 OK
     python -m app.robot --tool pick_from_slot slot=2 place=사용자     도구 하나를 명령 모듈 없이 실행
     python -m app.robot --chat                       키보드 명령 → Claude → 실제 로봇 (app.agent 사용)
 
@@ -26,6 +28,7 @@ import sys
 import threading
 import time
 
+from .arm import ArmError
 from .backend import So101Robot, required_motions
 from .config import JOINTS, RobotConfig
 from .motions import Motion, hold, list_motions, observe, play, record
@@ -108,13 +111,18 @@ def cmd_pose(cfg: RobotConfig) -> int:
     f = robot._follower
     try:
         f.bus.disable_torque()
-        print("토크를 껐습니다. 팔로워를 손으로 원하는 자세에 두세요. 1초마다 관절값을 찍습니다. 끝내려면 Enter.")
-        print("자세표(poses.py)에 넣을 때는 아래 리스트를 그대로 복사하면 됩니다.\n")
+        print("토크를 껐습니다. 팔로워를 손으로 원하는 자세에 두세요. 1초마다 관절값과 손끝 좌표를 찍습니다. 끝내려면 Enter.")
+        print("자세표(poses.py)에는 관절각 리스트를 그대로, 또는 xyz 를 Slot(xyz=(x, y, z)) 로 넣습니다.\n")
         stop = threading.Event()
         _enter_thread(stop.set)
         while not stop.is_set():
             fr = observe(f)
-            print(f"\r  [{', '.join(f'{v:6.1f}' for v in fr)}]   {_fmt(fr)}   ", end="", flush=True)
+            try:
+                ps = robot.arm.kin.pose(dict(zip(JOINTS, fr)))
+                xyz = f"xyz=({ps['x']:6.1f}, {ps['y']:6.1f}, {ps['z']:6.1f}) pitch={ps['pitch']:5.1f}"
+            except Exception:   # noqa: BLE001
+                xyz = ""
+            print(f"\r  [{', '.join(f'{v:6.1f}' for v in fr)}]   {xyz}   ", end="", flush=True)
             time.sleep(1.0)
         print()
     finally:
@@ -192,6 +200,41 @@ def cmd_tool(cfg: RobotConfig, tool: str, kv: list[str], speed: float, release: 
     return 0
 
 
+def cmd_goto(cfg: RobotConfig, xyz: list[float], pitch: float, roll: float, speed: float, release: bool) -> int:
+    robot = So101Robot(cfg)
+    robot.connect()
+    try:
+        before = robot.arm.pose()
+        print(f"지금 손끝: x={before['x']:.1f} y={before['y']:.1f} z={before['z']:.1f} pitch={before['pitch']:.1f}")
+        print(f"목표     : x={xyz[0]:.1f} y={xyz[1]:.1f} z={xyz[2]:.1f} pitch={pitch:.1f} roll={roll:.1f}  (멈추려면 Enter)")
+        _enter_thread(robot.stop)
+        try:
+            ok = robot.arm.move_to(x=xyz[0], y=xyz[1], z=xyz[2], pitch=pitch, roll=roll, speed=min(1.0, speed * 0.3))
+        except ArmError as e:
+            print(f"갈 수 없습니다: {e}")
+            return 1
+        after = robot.arm.pose()
+        print(("완료" if ok else "정지됨") + f"  → x={after['x']:.1f} y={after['y']:.1f} z={after['z']:.1f}")
+    finally:
+        _finish(robot, release)
+    return 0
+
+
+def cmd_fk_check(cfg: RobotConfig) -> int:
+    robot = So101Robot(cfg)
+    robot.connect()
+    try:
+        q = robot.arm.read()
+        ps = robot.arm.pose()
+        print("관절: " + _fmt([q[j] for j in JOINTS]))
+        print(f"손끝: x={ps['x']:.1f} y={ps['y']:.1f} z={ps['z']:.1f} mm, pitch={ps['pitch']:.1f}°")
+        print("팔을 앞으로 수평하게 뻗은 상태라면 기준은 x≈390, y≈0, z≈226, pitch≈0 입니다.")
+        print("일정하게 어긋나면 app/robot/kinematics.json 의 joint_offsets_deg 로 보정하세요.")
+    finally:
+        _finish(robot, release=False)
+    return 0
+
+
 def cmd_chat(cfg: RobotConfig, speed: float) -> int:
     """명령 모듈을 실제 로봇에 연결해 키보드로 시험."""
     from app.agent import CommandAgent, EventLog
@@ -235,7 +278,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--record", metavar="NAME", help="동작 기록 후 motions/NAME.json 저장")
     p.add_argument("--play", metavar="NAME", help="기록된 동작 재생")
     p.add_argument("--home", action="store_true", help="대기 자세로")
-    p.add_argument("--pick", type=int, metavar="SLOT", help="N번 칸 집기 (joint 모드)")
+    p.add_argument("--pick", type=int, metavar="SLOT", help="N번 칸 집어 건네기 (joint 모드)")
+    p.add_argument("--goto", nargs=3, type=float, metavar=("X", "Y", "Z"), help="손끝을 (x y z) mm 로 직선 이동")
+    p.add_argument("--pitch", type=float, default=90.0, help="--goto 의 집게 기울기 (90 = 수직 아래)")
+    p.add_argument("--roll", type=float, default=0.0, help="--goto 의 손목 회전")
+    p.add_argument("--fk-check", action="store_true", help="현재 손끝 좌표 출력 (기구학 모델 확인)")
     p.add_argument("--tool", nargs="+", metavar="TOOL k=v", help="도구 실행. 예: --tool pick_from_slot slot=1 place=사용자")
     p.add_argument("--chat", action="store_true", help="키보드 명령 → Claude → 로봇")
     p.add_argument("--follower-port")
@@ -282,6 +329,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_tool(cfg, "go_home", [], args.speed, args.release)
     if args.pick is not None:
         return cmd_tool(cfg, "pick_from_slot", [f"slot={args.pick}", "place=사용자"], args.speed, args.release)
+    if args.goto:
+        return cmd_goto(cfg, args.goto, args.pitch, args.roll, args.speed, args.release)
+    if args.fk_check:
+        return cmd_fk_check(cfg)
     if args.tool:
         return cmd_tool(cfg, args.tool[0], args.tool[1:], args.speed, args.release)
     if args.chat:

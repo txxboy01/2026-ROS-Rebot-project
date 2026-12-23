@@ -12,18 +12,36 @@ SO-101 팔로워 암을 움직인다. 명령 모듈(`app/agent`)이 고른 도�
 
 | 방식 | 동작을 만드는 법 | 쓰임 |
 |---|---|---|
-| **joint** (기본) | 핵심 자세를 관절 각도 숫자로 적고(`poses.py`) 보간 이동으로 조합. `pick(slot)` 하나가 모든 칸을 처리 | pick / place / handover / home |
+| **joint** (기본) | 자세표(`poses.py`)를 조합. 칸은 **관절 각도** 또는 **손끝 좌표(mm)**로 적고, 좌표는 역기구학으로 푼다. 궤적은 5차 다항식(MoveJ) / 직선(MoveL) | pick / place / handover / home |
 | replay | 리더 암으로 시연한 궤적을 json으로 기록해 재생 (`motions/`) | 몸짓(greet/nod/wave…), joint 모드의 대체 |
 
-둘 다 공구 거치대와 건네기 패드 위치가 고정돼 있어야 한다. 카메라로 위치를 찾는 기능(`vision.top`)은 다음 단계.
+둘 다 공구 거치대와 건네기 패드 위치가 고정돼 있어야 한다. 카메라로 위치를 찾는 기능(`vision.top`)은 다음 단계이며, 그때는 `TaskController.pick_at(x, y, z)` 로 바로 이어진다.
+
+기구학(`kinematics.py`)·궤적(`motion.py`)·안전 연결 절차(`arm.py`의 `connect_follower`)는 기업 담당자가 공유한 참고 구현 [stresszero/so101-robot-control](https://github.com/stresszero/so101-robot-control) (MIT)에서 가져와 우리 모듈 구조에 맞췄다. 좌표계는 베이스 기준 mm, X 앞 / Y 왼쪽 / Z 위, pitch 90 = 집게 수직 아래.
+
+```
+app/robot/
+  backend.py      So101Robot — 도구 → 동작 (RobotBackend)
+  poses.py        자세표 Poses/Slot, TaskController (pick/place/handover/home/pick_at)
+  arm.py          Arm — MoveJ/MoveL/집게, connect_follower (튐 없는 연결)
+  kinematics.py   FK/IK (참고 구현)     kinematics.json  보정값·안전 한계
+  motion.py       5차 보간, 직선 경로 계획 (참고 구현)
+  motions.py      리더 암 기록·재생 (몸짓용)     motions/*.json
+  ports.py        COM 포트 찾기
+```
 
 ### 자세표 만들기·고치기 (joint 모드)
 
 ```bash
-python -m app.robot --pose --follower-port COM4     # 토크가 꺼진다. 팔을 손으로 옮기면 관절값이 1초마다 찍힌다
+python -m app.robot --fk-check --follower-port COM4   # 처음 한 번: 팔을 수평으로 뻗고 실행. x≈390 z≈226 이면 모델 OK
+python -m app.robot --pose --follower-port COM4       # 토크가 꺼진다. 팔을 손으로 옮기면 관절값과 손끝 xyz 가 1초마다 찍힌다
 ```
-원하는 자세(칸 위 공중, 내려가 쥐는 위치, 건네기 패드)에 두고 찍힌 리스트를 `app/robot/poses.py`의 `Poses`에 넣는다.
-거치대가 밀리면 그 칸 숫자만 다시 잰다. 집게는 `GRIP_CLOSED`(기본 4)보다 더 닫지 않는다 — 0까지 밀면 공구를 쥔 채 서보가 과부하로 멈춘다.
+원하는 자세(칸 위 공중, 내려가 쥐는 위치, 건네기 패드)에 두고, `app/robot/poses.py`의 `Poses.slots`에 넣는다.
+- 관절각으로: `Slot(above=[...], grasp=[...])`
+- 좌표로: `Slot(xyz=(x, y, z))` — 쥐는 위치만 적으면 공중 자세는 `lift_mm`(기본 60) 위로 자동. 거치대가 밀리면 숫자 하나만 고친다.
+
+집게는 `GRIP_CLOSED`(기본 4)보다 더 닫지 않는다 — 0까지 밀면 공구를 쥔 채 서보가 과부하로 멈춘다.
+좌표 이동을 따로 시험하려면 `python -m app.robot --goto 250 0 60 --pitch 90`. 닿지 않거나 책상(z<0) 아래면 움직이지 않고 이유를 말한다.
 
 ### 설치
 
@@ -95,6 +113,9 @@ robot.close()
 
 ### 안전
 
+- 연결할 때 토크를 켜기 전에 '목표 = 현재 위치'를 먼저 써서 팔이 튀지 않는다. 캘리브레이션 프롬프트도 뜨지 않는다.
+- 좌표 이동(MoveL)은 출발 전에 경로 전체를 역기구학으로 검사해, 닿지 않거나 최저 높이(`kinematics.json`의 `z_min_mm`) 아래이거나 관절이 급회전하면 거부한다.
+- 캘리브레이션 범위(여유 2도)를 역기구학의 관절 한계로 쓴다.
 - 동작이 끝나도 팔은 토크를 유지한 채 그 자리에 멈춘다 (떨어지지 않음). `--release`로 힘을 뺀다.
 - 집게 닫힘 한계 `GRIP_CLOSED`: 기록 재생에서도 이 값 아래로는 닫지 않는다 (과부하 방지).
 - 재생 시작 전 현재 자세에서 첫 프레임까지 1.5초 동안 보간 이동 (급출발 방지).
@@ -105,7 +126,7 @@ robot.close()
 ### 시험
 
 ```bash
-pytest tests/test_robot.py -q     # 모터 없이 가짜 팔로워로: 기록·재생·보간·속도 제한·정지·집게 한계·joint 동작·도구 매핑
+pytest tests/test_robot.py -q     # 모터 없이: 기록·재생·정지·집게 한계·FK 기준값·IK·MoveL 거부·좌표 칸 집기·도구 매핑 (27개)
 ```
 
 ### 알아둘 점

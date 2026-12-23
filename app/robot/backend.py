@@ -7,7 +7,8 @@
     robot.close()
 
 동작 방식 (config.mode):
-    "joint"   관절 각도 자세표(poses.py)를 조합해 움직인다. 기본. 칸 추가·보정이 숫자 수정으로 끝난다.
+    "joint"   자세표(poses.py)를 조합해 움직인다. 기본. 칸은 관절 각도 또는 손끝 좌표(mm, 역기구학)로 적는다.
+              궤적은 5차 다항식(MoveJ) / 직선(MoveL). arm.py·kinematics.py·motion.py 참고.
     "replay"  리더 암으로 기록한 궤적(motions/*.json)을 재생한다. 몸짓(gesture)은 항상 이 방식.
 
 도구 → 동작:
@@ -25,8 +26,9 @@ import threading
 from pathlib import Path
 
 from .config import RobotConfig
+from .arm import Arm, ArmError, connect_follower
 from .motions import Motion, hold, list_motions, play
-from .poses import GRIP_CLOSED, JointController, Poses
+from .poses import GRIP_CLOSED, Poses, TaskController
 
 log = logging.getLogger(__name__)
 
@@ -47,19 +49,23 @@ class So101Robot:
         self._motions: dict[str, Motion] = {}
         self.speed = self.cfg.speed
         self.poses = poses or Poses()
-        self._joint: JointController | None = None
+        self.arm: Arm | None = None
+        self._task: TaskController | None = None
 
     # ---- 연결 ------------------------------------------------------------
     def connect(self) -> None:
-        if self._follower is None:
-            from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
-
+        real = self._follower is None
+        if real:
             if not self.cfg.follower_port:
                 raise ValueError("팔로워 포트를 모릅니다. RobotConfig(follower_port='COM4') 또는 ROBOT_FOLLOWER_PORT")
-            self._follower = SO101Follower(SO101FollowerConfig(
-                port=self.cfg.follower_port, id=self.cfg.follower_id, use_degrees=True))
-            self._follower.connect(calibrate=False)
-        self._joint = JointController(self._follower, self.poses, self.cfg.fps, self._stop, self.speed)
+            self._follower = connect_follower(self.cfg.follower_port, self.cfg.follower_id)
+        self.arm = Arm(self._follower, self._stop, self.cfg.fps)
+        if real:
+            try:
+                self.arm.apply_calibration_limits(self._follower.bus)
+            except Exception as e:   # noqa: BLE001
+                log.warning("캘리브레이션 한계를 IK에 반영하지 못했습니다 (모델 기본값 사용): %s", e)
+        self._task = TaskController(self.arm, self.poses, self.speed)
         self.reload_motions()
         log.info("로봇 연결: %s, 모드 %s, 동작 파일 %d개", self.cfg.follower_port, self.cfg.mode, len(self._motions))
 
@@ -94,14 +100,17 @@ class So101Robot:
             return {"ok": False, "message": f"로봇이 '{tool}' 도구를 지원하지 않습니다"}
         with self._lock:
             self._stop.clear()
-            if self._joint:
-                self._joint.speed = self.speed
+            if self._task:
+                self._task.speed = self.speed
             try:
                 return handler(**args)
             except TypeError as e:
                 return {"ok": False, "message": f"'{tool}' 인자가 맞지 않습니다: {e}"}
             except KeyError as e:
                 return {"ok": False, "message": f"자세표에 없는 칸입니다: {e}"}
+            except ArmError as e:
+                hold(self._follower)
+                return {"ok": False, "message": f"그 위치로는 갈 수 없습니다: {e}"}
             except Exception as e:   # noqa: BLE001  모터 통신 오류 등
                 log.exception("%s 실행 중 오류", tool)
                 return {"ok": False, "message": f"로봇 오류: {str(e).splitlines()[0]}"}
@@ -145,7 +154,7 @@ class So101Robot:
     # ---- 도구 ---------------------------------------------------------------
     def _go_home(self) -> dict:
         if self.cfg.mode == "joint":
-            ok, why = self._seq(self._joint.home)
+            ok, why = self._seq(self._task.home)
         else:
             ok, why = self._play("home")
         return {"ok": ok, "message": "대기 자세로 돌아왔습니다" if ok else why}
@@ -169,7 +178,7 @@ class So101Robot:
             return {"ok": False, "message": f"칸 번호는 1~{self.cfg.slots}입니다"}
 
         if self.cfg.mode == "joint":
-            j = self._joint
+            j = self._task
             if dest == 0:
                 ok, why = self._seq(lambda: j.pick(slot), j.handover, j.home)
             else:

@@ -1,26 +1,46 @@
-"""관절 각도(모터값) 기반 동작 — 핵심 자세를 숫자로 정의하고 조합해서 움직인다.
+"""자세표와 작업 동작 — 핵심 자세를 숫자로 정의하고 조합해서 pick / place / handover / home 을 만든다.
 
-기록·재생(motions.py)과 달리 시연 녹화가 필요 없다. 칸마다 자세 한 세트만 적으면 pick/place가 되고,
-거치대가 조금 밀리면 숫자만 고친다. 몸짓처럼 사람 손맛이 필요한 동작만 기록·재생으로 남긴다.
+자세는 두 가지로 적을 수 있다.
+  1) 관절 각도 (deg)            : --pose 로 팔을 손으로 옮겨 읽은 값. 지금 기본.
+  2) 손끝 좌표 (x, y, z mm)     : 거치대 칸의 위치. 역기구학(kinematics.py)으로 관절각을 계산한다.
+                                  --pose 가 좌표도 같이 찍어 주므로, 잰 자세의 x,y,z 를 적으면 된다.
+좌표가 적힌 칸은 좌표로, 없는 칸은 관절 각도로 움직인다. 좌표 방식은 칸이 2cm 밀리면 숫자 하나만 고치면 되고,
+카메라가 물체 위치를 (x, y) 로 알려주면 그대로 집을 수 있다.
 
-자세값은 12/21 기록(home / pick_slot1 / handover.json)에서 뽑았다. 자세를 새로 재려면
-    python -m app.robot --pose            # 팔로워를 손으로 옮긴 뒤 현재 관절값 출력 (토크 꺼짐)
-관절 순서: shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper (단위 도, gripper 0~100)
+관절 순서: shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper (gripper 0~100)
+좌표계: 베이스 기준 mm, X 앞 / Y 왼쪽 / Z 위. pitch 90 = 집게가 수직으로 아래를 봄.
+12/21 기록(home / pick_slot1 / handover.json)에서 뽑은 값으로 시작한다.
 """
 from __future__ import annotations
 
 import threading
-import time
 from dataclasses import dataclass, field
 
+from .arm import Arm, ArmError
 from .config import JOINTS
-from .motions import Follower, Frame, move_to, observe
+from .motions import Frame
 
 # ---- 집게 -----------------------------------------------------------------
 # 0이 완전히 닫힘. 공구를 쥔 채 0까지 밀면 서보가 과부하(Overload)로 멈추므로 조금 덜 닫는다.
 GRIP_CLOSED = 4.0
 GRIP_OPEN = 35.0
 GRIP_INDEX = JOINTS.index("gripper")
+ARM_ONLY = tuple(j for j in JOINTS if j != "gripper")
+
+
+def joints(frame: Frame) -> dict[str, float]:
+    return {j: float(v) for j, v in zip(JOINTS, frame)}
+
+
+@dataclass
+class Slot:
+    """거치대 칸 하나. xyz 가 있으면 좌표로, 없으면 above/grasp 관절각으로 움직인다."""
+    above: Frame | None = None         # 칸 위 공중 (관절각)
+    grasp: Frame | None = None         # 내려가 쥐는 자세 (관절각)
+    xyz: tuple[float, float, float] | None = None   # 쥐는 위치의 손끝 좌표 (mm)
+    pitch: float = 90.0                # 집게 기울기. 90 = 수직 아래
+    roll: float = 0.0                  # 손목 회전. 공구 손잡이 방향에 맞춘다
+    lift_mm: float = 60.0              # 공중 자세 = 쥐는 위치에서 이만큼 위
 
 
 @dataclass
@@ -29,101 +49,101 @@ class Poses:
 
     home: Frame = field(default_factory=lambda: [-8.0, -39.0, 68.0, 60.5, -5.6, GRIP_CLOSED])
 
-    # 칸 위 공중 자세(above)와 내려가 쥐는 자세(grasp). 칸은 베이스 회전(shoulder_pan)만 다르다고 가정하고
-    # 1번 칸 값에서 pan만 바꾼 값으로 시작한다. 실제 거치대에 맞춰 --pose 로 재서 고친다.
-    slot_above: dict[int, Frame] = field(default_factory=lambda: {
-        1: [-9.1, 25.2, -71.0, 95.3, 0.0, GRIP_OPEN],
-        2: [-24.0, 25.2, -71.0, 95.3, 0.0, GRIP_OPEN],
-        3: [-39.0, 25.2, -71.0, 95.3, 0.0, GRIP_OPEN],
-    })
-    slot_grasp: dict[int, Frame] = field(default_factory=lambda: {
-        1: [-9.2, 46.4, -17.8, 86.7, -3.3, GRIP_OPEN],
-        2: [-24.0, 46.4, -17.8, 86.7, -3.3, GRIP_OPEN],
-        3: [-39.0, 46.4, -17.8, 86.7, -3.3, GRIP_OPEN],
+    # 1번 칸은 기록값. 2·3번은 1번에서 베이스 회전만 15도씩 돌린 추정값 → 실제 거치대에 맞춰 --pose 로 다시 잰다.
+    slots: dict[int, Slot] = field(default_factory=lambda: {
+        1: Slot(above=[-9.1, 25.2, -71.0, 95.3, 0.0, GRIP_OPEN], grasp=[-9.2, 46.4, -17.8, 86.7, -3.3, GRIP_OPEN]),
+        2: Slot(above=[-24.0, 25.2, -71.0, 95.3, 0.0, GRIP_OPEN], grasp=[-24.0, 46.4, -17.8, 86.7, -3.3, GRIP_OPEN]),
+        3: Slot(above=[-39.0, 25.2, -71.0, 95.3, 0.0, GRIP_OPEN], grasp=[-39.0, 46.4, -17.8, 86.7, -3.3, GRIP_OPEN]),
     })
 
-    # 건네기 패드: 위 공중 자세와 내려놓는 자세 (handover.json 19~22초 구간)
-    handover_above: Frame = field(default_factory=lambda: [-38.6, 21.2, -46.1, 93.3, -5.1, GRIP_CLOSED])
-    handover_place: Frame = field(default_factory=lambda: [-40.2, 45.4, -42.0, 95.2, -5.3, GRIP_CLOSED])
+    # 건네기 패드 (handover.json 19~22초 구간)
+    handover: Slot = field(default_factory=lambda: Slot(
+        above=[-38.6, 21.2, -46.1, 93.3, -5.1, GRIP_CLOSED],
+        grasp=[-40.2, 45.4, -42.0, 95.2, -5.3, GRIP_CLOSED]))
 
-    # 이동 시간(초). 페르소나 motion_speed는 이 값을 나눠서 적용한다
-    t_travel: float = 1.5     # 공중 자세 사이
-    t_descend: float = 1.0    # 내려가기 / 올라오기
-    t_grip: float = 0.6       # 집게 여닫기
-    settle: float = 0.4       # 쥔 뒤 들어 올리기 전 대기
-
-
-def with_grip(pose: Frame, grip: float) -> Frame:
-    p = list(pose)
-    p[GRIP_INDEX] = grip
-    return p
+    # 속도 (최대 속도 대비 비율 0~1). 페르소나 motion_speed 를 곱해 쓴다
+    v_travel: float = 0.5      # 공중 자세 사이
+    v_descend: float = 0.3     # 내려가기 / 올라오기 (책상 근처는 천천히)
+    v_grip: float = 0.6
+    settle: float = 0.4        # 쥔 뒤 들어 올리기 전 대기
 
 
-class JointController:
-    """자세표를 바탕으로 pick/place/handover/home을 수행한다. stop 이벤트가 켜지면 그 자리에서 멈춘다."""
+class TaskController:
+    """자세표로 pick/place/handover/home 을 수행한다. stop 이벤트가 켜지면 그 자리에서 멈춘다."""
 
-    def __init__(self, follower: Follower, poses: Poses | None = None, fps: int = 30,
-                 stop: threading.Event | None = None, speed: float = 1.0):
-        self.f = follower
+    def __init__(self, arm: Arm, poses: Poses | None = None, speed: float = 1.0):
+        self.arm = arm
         self.p = poses or Poses()
-        self.fps = fps
-        self.stop = stop or threading.Event()
         self.speed = speed
 
-    # ---- 기본 동작 -------------------------------------------------------
-    def _go(self, pose: Frame, seconds: float) -> bool:
-        return move_to(self.f, pose, max(0.2, seconds / max(self.speed, 0.1)), self.fps, self.stop)
+    @property
+    def stop(self) -> threading.Event:
+        return self.arm.stop
 
-    def _grip(self, value: float) -> bool:
-        cur = observe(self.f)
-        return self._go(with_grip(cur, value), self.p.t_grip)
+    def _v(self, base: float) -> float:
+        return max(0.05, min(1.0, base * self.speed))
 
-    def current(self) -> Frame:
-        return observe(self.f)
+    # ---- 자세로 가기 (관절각 또는 좌표) --------------------------------------
+    def _to_above(self, s: Slot, grip: float, v: float) -> bool:
+        if s.xyz:
+            x, y, z = s.xyz
+            return self.arm.move_to(x=x, y=y, z=z + s.lift_mm, pitch=s.pitch, roll=s.roll, speed=v, gripper=grip)
+        q = joints(s.above)
+        q["gripper"] = grip
+        return self.arm.move_joints(q, v)
 
-    # ---- 복합 동작 ------------------------------------------------------
+    def _to_grasp(self, s: Slot, grip: float, v: float) -> bool:
+        if s.xyz:
+            x, y, z = s.xyz
+            return self.arm.move_to(x=x, y=y, z=z, pitch=s.pitch, roll=s.roll, speed=v, gripper=grip)
+        q = joints(s.grasp)
+        q["gripper"] = grip
+        return self.arm.move_joints(q, v)
+
+    # ---- 작업 ----------------------------------------------------------------
     def home(self) -> bool:
-        cur = observe(self.f)
-        # 집게는 그대로 두고 팔만 대기 자세로 (쥔 물체를 떨어뜨리지 않게)
-        return self._go(with_grip(self.p.home, cur[GRIP_INDEX]), self.p.t_travel)
+        q = joints(self.p.home)
+        q.pop("gripper")          # 집게는 그대로 (쥔 물체를 떨어뜨리지 않게)
+        return self.arm.move_joints(q, self._v(self.p.v_travel))
 
     def pick(self, slot: int) -> bool:
         """칸 위로 → 집게 열기 → 내려가기 → 닫기 → 잠깐 대기 → 들어 올리기. 끝: 칸 위 공중, 쥔 상태."""
-        above, grasp = self.p.slot_above[slot], self.p.slot_grasp[slot]
-        steps = [
-            lambda: self._go(with_grip(above, GRIP_OPEN), self.p.t_travel),
-            lambda: self._go(with_grip(grasp, GRIP_OPEN), self.p.t_descend),
-            lambda: self._grip(GRIP_CLOSED),
-            lambda: self._wait(self.p.settle),
-            lambda: self._go(with_grip(above, GRIP_CLOSED), self.p.t_descend),
-        ]
-        return all(s() for s in steps)
+        s = self.p.slots[slot]
+        return all(step() for step in (
+            lambda: self._to_above(s, GRIP_OPEN, self._v(self.p.v_travel)),
+            lambda: self._to_grasp(s, GRIP_OPEN, self._v(self.p.v_descend)),
+            lambda: self.arm.gripper(GRIP_CLOSED, self._v(self.p.v_grip)),
+            lambda: self.arm.wait(self.p.settle),
+            lambda: self._to_above(s, GRIP_CLOSED, self._v(self.p.v_descend)),
+        ))
 
     def place(self, slot: int) -> bool:
-        """쥔 채 칸 위로 → 내려가기 → 집게 열기 → 올라오기. 끝: 칸 위 공중, 연 상태."""
-        above, grasp = self.p.slot_above[slot], self.p.slot_grasp[slot]
-        steps = [
-            lambda: self._go(with_grip(above, GRIP_CLOSED), self.p.t_travel),
-            lambda: self._go(with_grip(grasp, GRIP_CLOSED), self.p.t_descend),
-            lambda: self._grip(GRIP_OPEN),
-            lambda: self._go(with_grip(above, GRIP_OPEN), self.p.t_descend),
-        ]
-        return all(s() for s in steps)
+        """쥔 채 칸 위로 → 내려가기 → 집게 열기 → 올라오기."""
+        s = self.p.slots[slot]
+        return self._put(s)
 
     def handover(self) -> bool:
         """쥔 채 건네기 패드 위로 → 내려놓기 → 집게 열기 → 올라오기."""
-        steps = [
-            lambda: self._go(with_grip(self.p.handover_above, GRIP_CLOSED), self.p.t_travel),
-            lambda: self._go(with_grip(self.p.handover_place, GRIP_CLOSED), self.p.t_descend),
-            lambda: self._grip(GRIP_OPEN),
-            lambda: self._go(with_grip(self.p.handover_above, GRIP_OPEN), self.p.t_descend),
-        ]
-        return all(s() for s in steps)
+        return self._put(self.p.handover)
 
-    def _wait(self, seconds: float) -> bool:
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            if self.stop.is_set():
-                return False
-            time.sleep(0.02)
-        return True
+    def _put(self, s: Slot) -> bool:
+        return all(step() for step in (
+            lambda: self._to_above(s, GRIP_CLOSED, self._v(self.p.v_travel)),
+            lambda: self._to_grasp(s, GRIP_CLOSED, self._v(self.p.v_descend)),
+            lambda: self.arm.gripper(GRIP_OPEN, self._v(self.p.v_grip)),
+            lambda: self._to_above(s, GRIP_OPEN, self._v(self.p.v_descend)),
+        ))
+
+    def pick_at(self, x: float, y: float, z: float, roll: float = 0.0, lift_mm: float = 60.0) -> bool:
+        """임의 좌표에서 집기. 카메라가 물체 위치를 알려줄 때 쓴다."""
+        s = Slot(xyz=(x, y, z), roll=roll, lift_mm=lift_mm)
+        return all(step() for step in (
+            lambda: self._to_above(s, GRIP_OPEN, self._v(self.p.v_travel)),
+            lambda: self._to_grasp(s, GRIP_OPEN, self._v(self.p.v_descend)),
+            lambda: self.arm.gripper(GRIP_CLOSED, self._v(self.p.v_grip)),
+            lambda: self.arm.wait(self.p.settle),
+            lambda: self._to_above(s, GRIP_CLOSED, self._v(self.p.v_descend)),
+        ))
+
+
+__all__ = ["ARM_ONLY", "ArmError", "GRIP_CLOSED", "GRIP_OPEN", "Poses", "Slot", "TaskController", "joints"]

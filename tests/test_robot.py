@@ -8,7 +8,9 @@ import pytest
 
 from app.robot import JOINTS, Motion, RobotConfig, So101Robot, play, record, required_motions
 from app.robot.motions import _lerp
-from app.robot.poses import GRIP_CLOSED, GRIP_OPEN, JointController, Poses
+from app.robot.arm import Arm, ArmError
+from app.robot.kinematics import SO101Kinematics
+from app.robot.poses import GRIP_CLOSED, GRIP_OPEN, Poses, Slot, TaskController
 
 
 class FakeFollower:
@@ -189,25 +191,36 @@ def test_play_clamps_gripper():
 
 
 def fast_poses():
-    return Poses(t_travel=0.02, t_descend=0.02, t_grip=0.02, settle=0.0)
+    return Poses(v_travel=1.0, v_descend=1.0, v_grip=1.0, settle=0.0)
+
+
+def fast_arm(f, stop=None):
+    """시험용: 세그먼트 최소 시간을 짧게."""
+    import app.robot.arm as armmod
+    a = Arm(f, stop, fps=200)
+    a.max_speeds = {j: 1e6 for j in JOINTS}          # 즉시 도달
+    a.planner.max_joint_speeds = a.max_speeds
+    a.planner.min_duration = 0.01
+    armmod.MIN_SEGMENT_S = 0.01
+    return a
 
 
 def test_joint_pick_sequence_ends_lifted_and_closed():
     f = FakeFollower()
-    jc = JointController(f, fast_poses(), fps=100)
-    assert jc.pick(1)
+    tc = TaskController(fast_arm(f), fast_poses())
+    assert tc.pick(1)
     assert f.pos["gripper.pos"] == GRIP_CLOSED
-    assert abs(f.pos["shoulder_lift.pos"] - jc.p.slot_above[1][1]) < 1e-6
-    grips = [a["gripper.pos"] for a in f.sent]
+    assert abs(f.pos["shoulder_lift.pos"] - tc.p.slots[1].above[1]) < 1e-6
+    grips = [a["gripper.pos"] for a in f.sent if "gripper.pos" in a]
     assert GRIP_OPEN in grips and grips.index(GRIP_OPEN) < len(grips) - 1   # 열었다가 닫음
 
 
 def test_joint_handover_opens_gripper():
     f = FakeFollower()
-    jc = JointController(f, fast_poses(), fps=100)
-    assert jc.handover()
+    tc = TaskController(fast_arm(f), fast_poses())
+    assert tc.handover()
     assert f.pos["gripper.pos"] == GRIP_OPEN
-    assert abs(f.pos["shoulder_pan.pos"] - jc.p.handover_above[0]) < 1e-6
+    assert abs(f.pos["shoulder_pan.pos"] - tc.p.handover.above[0]) < 1e-6
 
 
 def test_joint_mode_pick_from_slot_no_motion_files(tmp_path):
@@ -226,7 +239,7 @@ def test_joint_mode_pick_from_slot_no_motion_files(tmp_path):
 def test_joint_mode_stop_interrupts(tmp_path):
     f = FakeFollower()
     r = So101Robot(RobotConfig(motions_dir=tmp_path, approach_s=0.0, mode="joint"),
-                   follower=f, poses=Poses(t_travel=2.0, t_descend=2.0))
+                   follower=f, poses=Poses(v_travel=0.05, v_descend=0.05))
     r.connect()
     threading.Timer(0.05, r.stop).start()
     t0 = time.monotonic()
@@ -238,3 +251,66 @@ def test_joint_mode_stop_interrupts(tmp_path):
 def test_required_motions_by_mode():
     assert required_motions(3, "joint") == [f"gesture_{g}" for g in ("greet", "nod", "shake_head", "wave")]
     assert "pick_slot3" in required_motions(3, "replay")
+
+
+# ---- 기구학 / 좌표 이동 ----------------------------------------------------------
+
+COMFY = {"shoulder_pan": 0.0, "shoulder_lift": -30.0, "elbow_flex": 45.0, "wrist_flex": 20.0,
+         "wrist_roll": 0.0, "gripper": 10.0}
+
+
+def test_fk_reference_pose():
+    k = SO101Kinematics()
+    p = k.pose({j: 0.0 for j in JOINTS})
+    assert abs(p["x"] - 391.36) < 0.05 and abs(p["z"] - 226.47) < 0.05 and abs(p["pitch"]) < 1e-6
+
+
+def test_ik_round_trip_small():
+    k = SO101Kinematics()
+    tgt = k.pose(COMFY)
+    seed = {**COMFY, "shoulder_lift": -20.0, "elbow_flex": 35.0}
+    sol, info = k.ik(tgt, seed)
+    assert info["converged"]
+    p = k.pose(sol)
+    assert abs(p["x"] - tgt["x"]) < 1 and abs(p["z"] - tgt["z"]) < 1
+
+
+def test_arm_move_to_reaches_target_and_keeps_gripper():
+    f = FakeFollower({f"{j}.pos": v for j, v in COMFY.items()})
+    arm = fast_arm(f)
+    p0 = arm.pose()
+    assert arm.move_to(z=p0["z"] + 30, speed=1.0)
+    p1 = arm.pose()
+    assert abs(p1["z"] - (p0["z"] + 30)) < 1.5 and abs(p1["x"] - p0["x"]) < 1.5
+    assert f.pos["gripper.pos"] == 10.0
+
+
+def test_arm_move_to_rejects_unreachable():
+    f = FakeFollower({f"{j}.pos": v for j, v in COMFY.items()})
+    arm = fast_arm(f)
+    with pytest.raises(ArmError):
+        arm.move_to(x=900, speed=1.0)            # 최대 도달 거리 밖
+    with pytest.raises(ArmError):
+        arm.move_to(z=-50, speed=1.0)            # 책상 아래
+
+
+def test_cartesian_slot_pick():
+    f = FakeFollower({f"{j}.pos": v for j, v in COMFY.items()})
+    arm = fast_arm(f)
+    p0 = arm.pose()
+    poses = fast_poses()
+    poses.slots[1] = Slot(xyz=(p0["x"] - 30, p0["y"], 40.0), pitch=p0["pitch"], lift_mm=40)
+    tc = TaskController(arm, poses)
+    assert tc.pick(1)
+    p = arm.pose()
+    assert abs(p["z"] - 80.0) < 2 and f.pos["gripper.pos"] == GRIP_CLOSED
+
+
+def test_backend_reports_unreachable_as_message(tmp_path):
+    f = FakeFollower({f"{j}.pos": v for j, v in COMFY.items()})
+    poses = fast_poses()
+    poses.slots[1] = Slot(xyz=(900.0, 0.0, 40.0))
+    r = So101Robot(RobotConfig(motions_dir=tmp_path, mode="joint"), follower=f, poses=poses)
+    r.connect()
+    res = r.run("pick_from_slot", {"slot": 1, "place": "사용자"})
+    assert res["ok"] is False and "갈 수 없" in res["message"]
