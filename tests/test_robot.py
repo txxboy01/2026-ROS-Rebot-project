@@ -314,3 +314,33 @@ def test_backend_reports_unreachable_as_message(tmp_path):
     r.connect()
     res = r.run("pick_from_slot", {"slot": 1, "place": "사용자"})
     assert res["ok"] is False and "갈 수 없" in res["message"]
+
+
+# ---- 통합: 팀원 CommandAgent(오프라인) → So101Robot ------------------------------
+
+def test_agent_offline_drives_so101(tmp_path):
+    from app.agent import AgentConfig, CommandAgent, EventLog, build_tools
+    for g in ("greet", "nod", "shake_head", "wave"):
+        motion(f"gesture_{g}", [[0] * 6, [1] * 6], fps=1000).save(tmp_path)
+    r = So101Robot(RobotConfig(motions_dir=tmp_path, mode="joint"), follower=FakeFollower(), poses=fast_poses())
+    r.connect()
+    assert "pick_from_slot" in [t.name for t in build_tools(r.capabilities)]
+    assert r.self_check() == {"ok": True, "joints": 6} and r.world() == []
+    log = []
+    agent = CommandAgent(r, AgentConfig(offline=True), on_event=EventLog(str(tmp_path / "ev.jsonl"), echo=log.append))
+    agent.handle("1번 칸 거 줘")
+    calls = [(e["name"], e["args"]) for e in log if e["type"] == "tool_call"]
+    assert calls == [("pick_from_slot", {"slot": 1, "place": "사용자"})]
+    # 카메라용 도구는 막다른 길이 되지 않는다
+    assert r.run("hand_over", {"target_id": "slot_2"})["ok"]
+    assert "pick_from_slot" in r.run("hand_over", {"target_id": "obj_7"})["message"]
+    assert r.run("find_objects", {})["ok"] is False
+
+
+def test_factory_mock_default(tmp_path):
+    import argparse
+    from app.robot.factory import add_robot_args, make_robot
+    p = argparse.ArgumentParser(); add_robot_args(p)
+    args = p.parse_args([])
+    robot = make_robot(args, {"gripper", "vision.top"})
+    assert type(robot).__name__ == "MockRobot" and "vision.top" in robot.capabilities

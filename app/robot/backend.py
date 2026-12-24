@@ -119,6 +119,23 @@ class So101Robot:
         """정지어·정지 버튼. 어느 스레드에서 불러도 즉시 돌아온다. 동작 루프가 다음 주기에 멈춘다."""
         self._stop.set()
 
+    # ---- 화면·실행기용 (app/web Console 이 있으면 쓴다) -------------------------
+    def self_check(self) -> dict:
+        """비상정지 해제 후 점검: 모터 6개가 읽히는지."""
+        try:
+            q = self.arm.read()
+            return {"ok": len(q) == 6, "joints": len(q)}
+        except Exception as e:   # noqa: BLE001
+            return {"ok": False, "joints": 0, "error": str(e).splitlines()[0]}
+
+    def world(self) -> list[dict]:
+        """작업대 물체 목록. 카메라 인식이 없으므로 비어 있다 (화면은 칸만 그린다)."""
+        return []
+
+    def describe(self) -> str:
+        return (f"SO-101 실제 로봇 ({self.cfg.follower_port}, 모드 {self.cfg.mode}, 칸 {self.cfg.slots}개, "
+                f"동작 파일 {len(self._motions)}개)")
+
     # ---- 동작 실행 ---------------------------------------------------------
     def _play(self, *names: str) -> tuple[bool, str]:
         """기록된 동작 파일을 차례로 재생. (성공 여부, 실패 메시지)"""
@@ -194,6 +211,35 @@ class So101Robot:
         msg = (f"{slot}번 칸의 물체를 사용자에게 건넸습니다" if dest == 0
                else f"{slot}번 칸의 물체를 {dest}번 칸에 놓았습니다")
         return {"ok": ok, "message": msg if ok else why}
+
+
+    # ---- 카메라용 도구 (vision.top 이 없을 때의 대체 동작) -----------------------
+    # find_objects 가 없으면 LLM 이 물체 id 를 알 수 없다. id 가 칸 번호처럼 생겼으면("slot_2", "2번 칸", "2")
+    # 그 칸으로 처리하고, 아니면 pick_from_slot 을 쓰라고 안내한다. 카메라가 붙으면 여기를 실제 구현으로 바꾼다.
+    _NO_VISION = "카메라 인식이 없어 물체 id로는 집을 수 없습니다. 칸 번호로 pick_from_slot 을 쓰세요"
+
+    def _slot_from_id(self, target_id: str) -> int | None:
+        m = re.search(r"(\d+)", str(target_id))
+        n = int(m.group(1)) if m else None
+        return n if n is not None and 1 <= n <= self.cfg.slots else None
+
+    def _pick_and_place(self, target_id: str, place: str) -> dict:
+        slot = self._slot_from_id(target_id)
+        if slot is None:
+            return {"ok": False, "message": self._NO_VISION}
+        return self._pick_from_slot(slot, place)
+
+    def _hand_over(self, target_id: str, orientation: str = "any") -> dict:
+        slot = self._slot_from_id(target_id)
+        if slot is None:
+            return {"ok": False, "message": self._NO_VISION}
+        return self._pick_from_slot(slot, "사용자")
+
+    def _find_objects(self, color: str | None = None, kind: str | None = None) -> dict:
+        return {"ok": False, "count": 0, "objects": [], "message": self._NO_VISION}
+
+    def _tidy_up(self, rule: str = "kind") -> dict:
+        return {"ok": False, "message": self._NO_VISION}
 
 
 def required_motions(slots: int, mode: str = "joint") -> list[str]:
