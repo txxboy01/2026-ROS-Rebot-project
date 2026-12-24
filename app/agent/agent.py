@@ -115,6 +115,27 @@ class CommandAgent:
         self.messages = []
         self._turns = 0
 
+    def set_persona(self, name: str) -> None:
+        """화면 등 바깥에서 페르소나를 바꾼다. 처리 중인 명령이 있으면 끝난 뒤에 바뀐다.
+
+        대화는 유지하고 시스템 프롬프트만 새 말투로 바꾼다.
+        """
+        if name not in PERSONAS:
+            raise ValueError(f"모르는 페르소나: {name}. 가능: {list(PERSONAS)}")
+        with self._lock:
+            self.persona = name
+            if self.messages:
+                self._start_session()
+        self.on_event({"type": "persona", "name": name})
+
+    def new_session(self) -> None:
+        """대화를 새로 시작한다. 처리 중인 명령이 있으면 끝난 뒤에 한다.
+
+        로봇 능력이 바뀌어 도구 목록이 달라졌거나 작업대를 초기화했을 때 부른다.
+        """
+        with self._lock:
+            self.reset()
+
     @property
     def waiting_answer(self) -> bool:
         """되물은 질문의 답을 기다리는 중인지."""

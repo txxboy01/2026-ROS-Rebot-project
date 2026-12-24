@@ -40,8 +40,8 @@ class VoiceCommandRunner:
         self.on_event(t.to_event())
         self.stop()
 
-    def stop(self) -> None:
-        """정지어, 화면 정지 버튼 등에서 부른다."""
+    def stop(self, source: str = "voice") -> None:
+        """정지어, 화면 정지 버튼 등에서 부른다. source는 이벤트에 남길 정지 경로."""
         if self.interrupt is not None:
             try:
                 self.interrupt()
@@ -52,7 +52,7 @@ class VoiceCommandRunner:
         finally:
             self.agent.cancel()
             dropped = self._drain()
-            self.on_event({"type": "estop", "source": "voice", "dropped_commands": dropped})
+            self.on_event({"type": "estop", "source": source, "dropped_commands": dropped})
             self.on_reply(AgentReply("멈췄습니다.", "cancelled"))
 
     def start(self) -> None:

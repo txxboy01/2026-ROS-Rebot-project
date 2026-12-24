@@ -30,10 +30,12 @@ def resolve_output_device(device: str | int | None) -> int | None:
         return device
     if device.isdigit():
         return int(device)
+    from app.audio.mic import pick_device
+
     devices = list_output_devices()
-    for d in devices:
-        if device.lower() in d["name"].lower():
-            return d["index"]
+    index = pick_device(device, devices)
+    if index is not None:
+        return index
     names = ", ".join(f'{d["index"]}:{d["name"]}' for d in devices)
     raise ValueError(f'"{device}" 이름의 스피커가 없습니다. 사용 가능: {names}')
 
