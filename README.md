@@ -65,6 +65,19 @@ python -m app.realtime.samples                    # 같은 문장을 목소리�
 
 `tests/test_realtime.py`는 서버 대신 가짜 연결로 돈다(도구 호출 흐름, 되묻기, 페르소나, 정지, 반이중, 끊겼을 때 고정 명령어). 실제 서버와 맞춰 보려면 `python -m app.realtime --text`로 확인한다.
 
+
+## 실제 로봇으로 실행 (app/robot)
+
+세 실행기 모두 `--robot so101` 을 붙이면 가짜 작업대 대신 SO-101 을 움직인다. 포트는 `--follower-port COM4`, 하나만 꽂혀 있으면 자동.
+
+```bash
+python -m app.agent --robot so101 --follower-port COM4              # 키보드 → Claude → 로봇
+python -m app.realtime --robot so101 --follower-port COM4           # 음성(OpenAI Realtime) → 로봇
+python -m app.web --robot so101 --follower-port COM4 --voice --open # 상태 화면 + 음성 → 로봇
+```
+
+로봇 모듈 설치·캘리브레이션·자세표는 [app/robot/README.md](app/robot/README.md). 카메라 인식이 아직 없으므로 실제 로봇에서는 `pick_from_slot / go_home / gesture` 만 쓰인다 (`--no-camera` 프로필과 같음).
+
 ## 음성 입력 모듈 (`app/audio`)
 
 마이크 소리를 받아 발화 구간을 자르고, 한국어 텍스트로 바꿔 넘겨준다. 정지어("멈춰", "정지", "스톱", "그만")는 따로 감지해서 말이 끝나기 전에도 알린다.

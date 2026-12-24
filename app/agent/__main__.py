@@ -1,10 +1,11 @@
-"""명령 해석 실행기. 로봇 대신 가짜 작업대(MockRobot)로 동작을 확인한다.
+"""명령 해석 실행기. 기본은 가짜 작업대(MockRobot), --robot so101 이면 실제 로봇.
 
     python -m app.agent                  키보드로 명령 입력
     python -m app.agent --voice          마이크로 명령 (말이 끝나면 자동 인식)
     python -m app.agent --voice --ptt    Enter 누르고 말하고 Enter
     python -m app.agent --offline        LLM 없이 고정 명령어만
     python -m app.agent --no-camera      카메라 없는 로봇 프로필로 (도구 목록이 바뀜)
+    python -m app.agent --robot so101 --follower-port COM4     실제 SO-101 로봇으로
     python -m app.agent --tts off        음성 안내 끄기 (기본 auto: 클로바 키 있으면 클로바, 없으면 Windows 음성)
     python -m app.agent --voice --audio-device PowerConf   마이크와 스피커를 장치 하나로 (스피커폰)
 
@@ -72,6 +73,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--speaker-device", help="스피커 이름 일부 또는 번호")
     p.add_argument("--audio-device", help="마이크와 스피커를 같은 장치로 (이름 일부, 예: PowerConf). "
                                          "기본값은 환경변수 AUDIO_DEVICE")
+    from app.robot.factory import add_robot_args, make_robot
+
+    add_robot_args(p)
     args = p.parse_args(argv)
 
     for stream in (sys.stdin, sys.stdout, sys.stderr):   # Windows 한글 깨짐 방지
@@ -113,10 +117,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.effort:
         cfg.effort = args.effort
     caps = {"gripper"} if args.no_camera else {"gripper", "vision.top", "vision.front"}
-    robot = MockRobot(capabilities=caps)
+    robot = make_robot(args, caps)
     agent = CommandAgent(robot, cfg, on_event=events)
 
-    print(f"가짜 작업대 ({'카메라 없음' if args.no_camera else '카메라 있음'}):\n{robot.describe()}")
+    print(f"{'가짜 작업대' if isinstance(robot, MockRobot) else '로봇'} ({'카메라 없음' if 'vision.top' not in robot.capabilities else '카메라 있음'}):\n{robot.describe()}")
     print("칸: 1번 칸, 2번 칸, 3번 칸\n")
     speaker = make_speaker(args, events)
     try:
@@ -126,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if speaker is not None:
             speaker.close()
+        if hasattr(robot, "close"):
+            robot.close()
 
 
 def make_speaker(args, events: EventLog):

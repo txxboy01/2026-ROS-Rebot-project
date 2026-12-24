@@ -1,4 +1,4 @@
-"""OpenAI Realtime 음성 대화 실행기. 로봇 대신 가짜 작업대(MockRobot)로 돈다.
+"""OpenAI Realtime 음성 대화 실행기. 기본은 가짜 작업대(MockRobot), --robot so101 이면 실제 로봇.
 
     python -m app.realtime                         말로 명령하고 말로 답을 듣는다
     python -m app.realtime --text                  키보드로 명령, 글자로 답 (마이크·스피커 없이 개발)
@@ -73,6 +73,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--audio-device", help="마이크와 스피커를 같은 장치로 (이름 일부). 기본값은 환경변수 AUDIO_DEVICE")
     p.add_argument("--log", default="logs/events.jsonl", help="이벤트 로그 파일")
     p.add_argument("-q", "--quiet", action="store_true", help="도구 호출 과정은 숨기고 답만 표시")
+    from app.robot.factory import add_robot_args, make_robot
+
+    add_robot_args(p)
     args = p.parse_args(argv)
 
     for stream in (sys.stdin, sys.stdout, sys.stderr):   # Windows 한글 깨짐 방지
@@ -98,13 +101,17 @@ def main(argv: list[str] | None = None) -> int:
 
     events = EventLog(args.log, echo=make_echo(args.quiet))
     caps = {"gripper"} if args.no_camera else {"gripper", "vision.top", "vision.front"}
-    robot = MockRobot(capabilities=caps)
-    print(f"가짜 작업대 ({'카메라 없음' if args.no_camera else '카메라 있음'}):\n{robot.describe()}")
+    robot = make_robot(args, caps)
+    print(f"{'가짜 작업대' if isinstance(robot, MockRobot) else '로봇'} ({'카메라 없음' if 'vision.top' not in robot.capabilities else '카메라 있음'}):\n{robot.describe()}")
     print("칸: 1번 칸, 2번 칸, 3번 칸\n")
 
-    if args.text:
-        return run_text(robot, cfg, events)
-    return run_voice(robot, cfg, events, args)
+    try:
+        if args.text:
+            return run_text(robot, cfg, events)
+        return run_voice(robot, cfg, events, args)
+    finally:
+        if hasattr(robot, "close"):
+            robot.close()
 
 
 def _connect_or_explain(session: RealtimeSession) -> bool:
