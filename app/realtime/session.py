@@ -248,6 +248,24 @@ class RealtimeSession:
             self.on_event({"type": "estop", "source": source})
             self._reply(AgentReply(STOPPED, "cancelled"), speak_locally=True)
 
+    @property
+    def hold_remaining(self) -> float:
+        """정지 직후 새 응답을 받지 않는 시간이 얼마나 남았는지(초)."""
+        return max(0.0, self._hold_until - time.monotonic())
+
+    def set_persona(self, name: str) -> None:
+        """상태 화면에서 말투를 바꿀 때."""
+        if name not in PERSONAS:
+            raise ValueError(f"모르는 페르소나: {name}. 가능: {list(PERSONAS)}")
+        self._set_persona(name)
+
+    def refresh_tools(self) -> None:
+        """로봇 능력이 바뀌었을 때 도구 목록과 지시문을 다시 보낸다."""
+        self._tools = build_tools(self.robot.capabilities)
+        self._send({"type": "session.update",
+                    "session": {"type": "realtime", "instructions": self._instructions(),
+                                "tools": [realtime_tool(t) for t in self._tools]}})
+
     # ---- 연결 ------------------------------------------------------------
     def _read_loop(self) -> None:
         delays = self.cfg.reconnect_delays_s
@@ -452,11 +470,11 @@ class RealtimeSession:
         if resp.get("id") in (None, self._response_id):
             self._response_id = None
         usage = resp.get("usage") or {}
-        self.on_event({"type": "llm", "status": resp.get("status"),
+        calls = [o for o in resp.get("output") or [] if o.get("type") == "function_call"]
+        self.on_event({"type": "llm", "status": resp.get("status"), "calls": len(calls),
                        "reason": (resp.get("status_details") or {}).get("reason"),
                        "input_tokens": usage.get("input_tokens"),
                        "output_tokens": usage.get("output_tokens")})
-        calls = [o for o in resp.get("output") or [] if o.get("type") == "function_call"]
         if calls and resp.get("status") == "completed":
             self._submit(lambda: self._run_calls(calls))
         elif self._jobs.empty():

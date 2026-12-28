@@ -385,39 +385,40 @@ python -m app.agent --voice --audio-device PowerConf         # 마이크와 스�
 - 명령 해석 프롬프트에 "답에 멈춰·정지·그만·스톱을 쓰지 않는다"를 넣었다. 로봇이 자기 말로 멈추는 것을 막기 위해서다.
 - Windows 음성은 PowerShell을 띄우므로 문장마다 1초쯤 걸린다. 시연은 클로바 기준으로 한다.
 
-## 상태 화면 서버 (`app/web`)
+## 상태 화면 (`app/web`)
 
-음성 입력·명령 해석·음성 안내를 그대로 돌리면서, 그 이벤트를 브라우저 화면으로 보내고 화면 조작(입력창 명령, 되묻기 선택지, 정지 버튼, 페르소나, 카메라 분리)을 받아 넘긴다. 화면은 `app/web/static/index.html` 한 파일이다.
+음성 대화와 로봇을 그대로 돌리면서 진행 상황을 브라우저에 보여주고, 화면 조작(명령 입력, 되묻기 선택지, 정지, 말투)을 받아 넘긴다. 화면은 `app/web/static/`의 `index.html`, `app.css`, `app.js`이고 빌드 과정이 없다. 글꼴(Pretendard, OFL)도 들어 있어 인터넷 없이 같은 모양으로 뜬다.
 
 ```
-마이크 → app/audio ─┐                       ┌→ 스피커 (app/tts)
-                    ├→ VoiceCommandRunner → CommandAgent → RobotBackend
-화면 입력창 ────────┘          │ 이벤트 (logs/events.jsonl과 같은 형식)
-                               └→ FastAPI WebSocket /ws/events → 브라우저
+마이크, 화면 입력창 → 대화 엔진 (engines.py) → GuardedRobot → RobotBackend
+                      realtime | claude          정지 중에는 실행 안 함
+                         │ 이벤트 (logs/events.jsonl과 같은 형식)
+                         └→ FastAPI WebSocket /ws/events → 브라우저
 ```
 
 ```bash
-python -m app.web                          # 화면 입력만 (마이크 안 씀)
-python -m app.web --voice                  # 마이크 명령 + 화면
-python -m app.web --voice --ptt            # 화면의 마이크 버튼을 누르는 동안만 듣기
+python -m app.web --open                   # 화면 입력만 (마이크 안 씀)
 python -m app.web --voice --audio-device PowerConf --open
+python -m app.web --robot so101 --follower-port COM4 --voice --open
+python -m app.web --engine claude --voice --ptt    # 화면 버튼을 누르는 동안만 듣기
 python -m app.web --offline --tts off      # API 키 없이 화면만 확인
 ```
 
-브라우저에서 `http://localhost:8000`을 연다. 서버 없이 `index.html`을 파일로 열면 브라우저 안의 시뮬레이터로 돈다.
+브라우저에서 `http://localhost:8000`을 연다.
 
-- 정지: 정지어, 화면 정지 버튼, Space 두 번, 입력창의 "멈춰" 모두 `runner.stop()`으로 간다. 정지 뒤에는 "해제하고 재점검"을 누르기 전까지 명령을 받지 않는다.
-- 새로고침하거나 다른 PC에서 열어도 최근 이벤트 300개를 다시 받아 같은 화면이 된다. 다른 PC에서 보려면 `--host 0.0.0.0`.
-- 화면 전용 이벤트: `snapshot`(연결 직후), `state`(처리 단계), `world`(물체 목록), `joints`(집게 위치), `speech_start`/`speech_end`. 형식은 `app/web/server.py` 맨 위에 있다.
+- 대화 엔진: `--engine auto`(기본)는 `OPENAI_API_KEY`가 있으면 `realtime`(app/realtime), 없으면 `claude`(app/agent + app/tts)를 쓴다. `--offline`과 `--ptt`는 `claude` 쪽에서만 된다.
+- 정지: 정지어, 화면 정지 버튼, Space 두 번(입력창 밖), 입력창의 "멈춰". 정지 뒤에는 "점검하고 해제"를 누르기 전까지 로봇이 움직이지 않는다. 동작이 아직 안 멈췄거나 점검에 실패하면 풀리지 않는다. 서버와 연결이 끊기면 정지 버튼도 듣지 않으므로 화면에 크게 알린다. 물리 비상정지는 따로 있어야 한다.
+- 새로고침하거나 다른 PC에서 열어도 최근 이벤트 300개를 다시 받아 같은 화면이 된다. 다른 PC에서 보려면 `--host 0.0.0.0`. 로그인이 없어 같은 네트워크의 누구나 조작할 수 있으니 믿을 수 있는 망에서만 쓴다.
+- 이벤트 형식은 `app/web/server.py` 맨 위에 있다.
 
-로봇 제어 모듈과 맞출 부분 (없으면 지금처럼 동작):
+작업대 그림의 칸, 건네는 곳, 대기 위치는 실제 로봇이면 자세표(`app/robot/poses.py`)에서 읽는다. 팔 위치는 아직 명령으로 짐작한 값이다. 로봇 모듈이 동작 중의 관절값을 주면 `joints` 이벤트로 바꾼다.
+
+로봇 모듈이 주면 쓰는 것 (없어도 동작):
 
 | 메서드 | 돌려줄 것 | 쓰는 곳 |
 |---|---|---|
-| `world()` | `[{"id", "name", "kind", "color", "x", "y", "slot"}]` (mm, x 앞쪽, y 왼쪽) | 작업대 그림. 없으면 `MockRobot.objects`로 그린다 |
-| `self_check()` | `{"ok": True, "joints": 6}` | 정지 해제 후 재점검 |
-
-관절 값은 아직 도구 인자로 짐작한 위치다. 로봇 모듈이 실제 관절값을 주면 `joints` 이벤트로 바꾼다.
+| `world()` | `[{"id", "name", "kind", "color", "x", "y", "slot"}]` (mm, x 앞쪽, y 왼쪽) | 작업대의 물체 |
+| `self_check()` | `{"ok": True, "joints": 6}`. 실패면 `"error"`에 이유 | 정지를 풀기 전 점검 |
 
 ## 상태 화면 목업 (`mockup/index.html`)
 
