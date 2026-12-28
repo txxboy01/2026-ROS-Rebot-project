@@ -6,7 +6,7 @@
     python -m app.web --voice --audio-device PowerConf
     python -m app.web --offline --tts off      API 키 없이 화면만 확인
 
-로봇은 아직 MockRobot(가짜 작업대)이다. 실제 로봇 모듈이 생기면 Console(robot=...)로 넘긴다.
+로봇은 기본 MockRobot(가짜 작업대). --robot so101 --follower-port COM4 로 실제 SO-101 을 쓴다.
 """
 from __future__ import annotations
 
@@ -38,6 +38,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tts", default="auto", choices=["auto", "clova", "sapi", "off"], help="음성 안내 엔진")
     p.add_argument("--log", default="logs/events.jsonl", help="이벤트 로그 파일")
     p.add_argument("--step", type=float, default=1.0, help="가짜 로봇의 동작 한 번에 걸리는 초 (화면에서 움직임이 보이게)")
+    from app.robot.factory import add_robot_args, make_robot
+
+    add_robot_args(p)
     args = p.parse_args(argv)
     if args.ptt and not args.voice:
         p.error("--ptt는 --voice와 함께 쓴다")
@@ -62,12 +65,18 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         p.error(str(e))
 
-    console = Console(args, Hub())
+    caps = {"gripper"} if args.no_camera else {"gripper", "vision.top", "vision.front"}
+    robot = make_robot(args, caps, step_s=args.step)
+    console = Console(args, Hub(), robot=robot)
     url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:{args.port}"
     print(f"상태 화면: {url}   (끝내려면 Ctrl+C)", flush=True)
     if args.open:
         threading.Timer(1.5, webbrowser.open, args=(url,)).start()
-    uvicorn.run(create_app(console), host=args.host, port=args.port, log_level="warning")
+    try:
+        uvicorn.run(create_app(console), host=args.host, port=args.port, log_level="warning")
+    finally:
+        if hasattr(robot, "close"):
+            robot.close()
     return 0
 
 
