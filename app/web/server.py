@@ -1,15 +1,17 @@
 """상태 화면 서버 (설계서 5.7).
 
-명령 모듈(CommandAgent, VoiceCommandRunner)과 음성 입출력은 지금과 똑같이 돌고, 이 서버는
-그 이벤트를 브라우저로 보내고 화면 조작을 받아 넘기기만 한다.
+대화 엔진(engines.py: OpenAI Realtime 또는 Claude)이 내는 이벤트를 브라우저로 보내고, 화면 조작을
+받아 넘긴다. 정지 상태는 이 서버가 지킨다: 해제하기 전에는 어떤 엔진도 로봇을 움직이지 못한다.
 
 서버 → 화면 (WebSocket /ws/events, JSON 한 줄씩)
     logs/events.jsonl에 쓰는 이벤트 전부 (stt, llm, tool_call, tool_result, agent_reply,
     persona, estop, tts_start, tts_end, ...) + 화면 전용 이벤트:
-    snapshot   연결 직후 한 번. persona, capabilities, objects, estop, state, history(최근 이벤트)
+    snapshot   연결 직후 한 번. persona, capabilities, objects, layout, robot, engine, estop, state, history
     state      처리 단계. Idle | Listening | Planning | Confirm | Executing | Report | EStop | SelfCheck
     world      작업대 물체 {"objects": [{id, name, kind, color, x, y, slot}]} (mm, x 앞쪽, y 왼쪽)
-    joints     집게 목표 위치 {"x_mm", "y_mm", "gripper"(0 닫힘~1 열림)}. 지금은 도구 인자로 추정한 값
+    joints     집게 목표 위치 {"x_mm", "y_mm", "gripper"(0 닫힘~1 열림), "hold"(쥔 물체 id)}. 도구 인자로 추정한 값
+    robot_result  로봇 동작 하나의 결과 {"name", "ok", "message"}
+    engine     대화 엔진 상태 {"name", "label", "model", "connected", "offline"}
     speech_start / speech_end   마이크에 말소리가 들어옴 / 끝남
     toolbox, estop_release, selfcheck
 
@@ -19,7 +21,7 @@
     {"type": "stop", "source": "screen"}           정지 버튼, Space 두 번
     {"type": "release"}                            정지 해제와 재점검
     {"type": "persona", "name": "집사"}
-    {"type": "camera", "top": false}               상단 카메라 분리 흉내 (능력 변경)
+    {"type": "camera", "top": false}               상단 카메라 분리 흉내 (MockRobot일 때)
     {"type": "reset"}                              작업대 초기화 (MockRobot일 때)
 """
 from __future__ import annotations
@@ -30,23 +32,28 @@ import json
 import logging
 import re
 import threading
+import time
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
-from app.agent import AgentConfig, CommandAgent, EventLog, MockRobot, PERSONAS, VoiceCommandRunner, build_tools
+from app.agent import EventLog, MockRobot, PERSONAS, build_tools
 from app.agent.robot import DEFAULT_WORLD
+
+from .engines import ClaudeEngine, GuardedRobot, RealtimeEngine
 
 log = logging.getLogger(__name__)
 
 STATIC = Path(__file__).parent / "static"
 
-# 화면에 그릴 위치 (mm). 상태 화면(index.html)의 SLOTS, PAD, HOME과 같은 값
+# 가상 작업대의 배치 (mm). 실제 로봇은 자세표에서 읽는다 (work_layout)
 SLOT_MM = {"1번 칸": (296, 120), "2번 칸": (296, 0), "3번 칸": (296, -120)}
 SLOT_OFF = [(0, 0), (0, 32), (0, -32), (-12, 16), (-12, -16)]
 PAD_MM = (120, -176)
@@ -109,73 +116,49 @@ class Hub:
 
 
 class Console:
-    """명령 모듈 한 벌과 화면을 묶는다. `python -m app.agent`의 run_voice와 같은 연결에 화면을 더한 것."""
+    """대화 엔진 하나와 로봇, 화면을 묶는다. 처리 단계와 정지 상태는 여기서 정한다."""
 
-    def __init__(self, args, hub: Hub, robot=None):
-        from app.agent.__main__ import make_speaker
-
+    def __init__(self, args, hub: Hub, robot=None, realtime_connect=None):
         self.args = args
         self.hub = hub
-        self.events = EventLog(args.log, echo=self._on_logged)
-        cfg = AgentConfig(offline=args.offline, persona=args.persona)
-        if args.model:
-            cfg.model = args.model
-        if args.effort:
-            cfg.effort = args.effort
-        caps = {"gripper"} if args.no_camera else {"gripper", "vision.top", "vision.front"}
-        self.robot = robot if robot is not None else MockRobot(capabilities=caps, step_s=args.step)
-        self.agent = CommandAgent(self.robot, cfg, on_event=self.events)
-        self.speaker = make_speaker(args, self.events)
-        self.runner = VoiceCommandRunner(self.agent, on_reply=self._on_reply, on_event=self.events,
-                                         interrupt=self.speaker.stop if self.speaker is not None else None)
-        self.listener = None
         self.estopped = False
         self.state = "Idle"
         self._listen_timer: threading.Timer | None = None
+        self.events = EventLog(args.log, echo=self._on_logged)
+        caps = {"gripper"} if args.no_camera else {"gripper", "vision.top", "vision.front"}
+        self.robot = robot if robot is not None else MockRobot(capabilities=caps, step_s=args.step)
+        self.is_mock = isinstance(self.robot, MockRobot)
+        self.guard = GuardedRobot(self.robot, blocked=lambda: self.estopped, on_result=self._robot_result)
+        self.layout = work_layout(self.robot)
+        if getattr(args, "engine", "claude") == "realtime":
+            self.engine = RealtimeEngine(self, self.guard, connect=realtime_connect)
+        else:
+            self.engine = ClaudeEngine(self, self.guard)
+
+    @property
+    def agent(self):
+        return getattr(self.engine, "agent", None)
 
     # ---- 수명 주기 -----------------------------------------------------------
     def start(self) -> None:
-        self.runner.start()
-        if self.args.voice:
-            self._start_voice()
+        self.engine.start()
 
     def close(self) -> None:
-        if self.listener is not None:
-            self.listener.close()
-        self.runner.close()
-        if self.speaker is not None:
-            self.speaker.close()
+        self.engine.close()
 
-    def _start_voice(self) -> None:
-        from app.audio import VoiceConfig, VoiceListener
+    # ---- 엔진과 로봇에서 오는 것 --------------------------------------------------
+    def reject(self, stt_event: dict) -> None:
+        """비상 정지 중에 들어온 명령. 기록만 남기고 실행하지 않는다."""
+        self.events(stt_event)
+        self.events({"type": "agent_reply", "status": "rejected", "options": [], "latency_s": 0,
+                     "text": "정지 상태입니다. 정지를 해제한 뒤 다시 말씀해 주세요."})
 
-        vcfg = VoiceConfig()
-        if self.args.device:
-            vcfg.audio.device = self.args.device
-        print("음성 인식 모델 불러오는 중...", flush=True)
-        self.listener = VoiceListener(on_transcript=self._heard, on_stop=self.runner.on_stop, cfg=vcfg,
-                                      push_to_talk=self.args.ptt,
-                                      on_speech_start=self._speech_start, on_speech_end=self._speech_end)
-        if self.speaker is not None:
-            # 로봇이 말하는 동안은 명령을 받지 않는다 (정지어는 계속 듣는다)
-            self.speaker.on_mute = self.listener.set_muted
-        self.listener.start()
-        print("마이크 준비됨", flush=True)
-
-    # ---- 명령 모듈에서 오는 것 --------------------------------------------------
-    def _heard(self, t) -> None:
-        if self.estopped:
-            self.events(t.to_event())
-            self._reject_estopped()
-            return
-        self.runner.on_transcript(t)
-
-    def _speech_start(self) -> None:
+    def speech_start(self) -> None:
         self.hub.publish({"type": "speech_start"})
         if self.state in ("Idle", "Confirm", "Report"):
             self._set_state("Listening")
 
-    def _speech_end(self) -> None:
+    def speech_end(self) -> None:
         self.hub.publish({"type": "speech_end"})
         # 잡음으로 판정되어 문장이 안 나오면 듣기 상태에서 빠져나온다
         if self._listen_timer is not None:
@@ -184,63 +167,92 @@ class Console:
         self._listen_timer.daemon = True
         self._listen_timer.start()
 
-    def _on_reply(self, r) -> None:
-        from app.agent.__main__ import speak
-
-        speak(self.speaker, self.agent, r)
+    def _robot_result(self, tool: str, out: dict) -> None:
+        self.hub.publish({"type": "robot_result", "name": tool, "ok": bool(out.get("ok")),
+                          "message": str(out.get("message") or "")})
+        if tool in MOTION_TOOLS:
+            if not self.estopped:
+                self._arm(*self.layout["home"], gripper=1.0)
+            self.publish_world()
 
     def _on_logged(self, e: dict) -> None:
         """EventLog가 파일에 쓴 이벤트를 화면으로 보내고, 처리 단계와 작업대 그림을 따라 바꾼다."""
         self.hub.publish(e)
         typ = e.get("type")
         if typ == "stt":
-            if not e.get("stop_word") and not self.estopped:
+            # Realtime의 받아쓰기는 도구 호출보다 늦게 올 수 있어 단계를 되돌리지 않는다
+            if not e.get("stop_word") and e.get("source") != "realtime":
                 self._set_state("Planning")
+        elif typ == "listening":
+            self._set_state("Listening" if e.get("active") else "Planning")
         elif typ == "tool_call":
-            if e.get("name") in MOTION_TOOLS:
+            if e.get("name") not in MOTION_TOOLS:
+                self._set_state("Planning")
+            elif not self.estopped:
                 self._set_state("Executing")
                 self._aim(e["name"], e.get("args") or {})
-        elif typ == "tool_result":
-            if e.get("name") in MOTION_TOOLS:
-                self._arm(*HOME_MM, gripper=1.0)
-            self.publish_world()
         elif typ == "agent_reply":
-            # 고정 명령어 모드는 tool_result를 남기지 않으므로 답이 나올 때 한 번 더 맞춘다
-            if e.get("tools"):
-                self._arm(*HOME_MM, gripper=1.0)
-                self.publish_world()
-            status = e.get("status")
-            if status == "asked":
-                self._set_state("Confirm")
-            elif status != "cancelled":
-                self._set_state("Report")
-                if self.speaker is None or not e.get("text"):
-                    self._set_state("Idle")
+            self._on_reply_event(e)
         elif typ in ("tts_end", "tts_error"):
             if self.state == "Report":
                 self._set_state("Idle")
+        elif typ == "llm":
+            if e.get("status") in ("failed", "cancelled", "incomplete"):
+                if self.state in ("Planning", "Report"):      # 답이 오지 않는다
+                    self._set_state("Idle")
+            elif self.engine.name == "realtime" and not e.get("calls") and self.state in ("Planning", "Report"):
+                self._finish_report()
+        elif typ in ("realtime_error", "realtime_disconnected"):
+            if self.state in ("Listening", "Planning"):
+                self._set_state("Idle")
+            self.publish_engine()
+        elif typ == "realtime_connected":
+            self.publish_engine()
         elif typ == "estop":
             self.estopped = True
+            self.guard.insist_stop()
             self._set_state("EStop")
             self.publish_world()
-        elif typ == "persona" or typ == "toolbox":
-            pass
+
+    def _on_reply_event(self, e: dict) -> None:
+        status = e.get("status")
+        if status == "asked":
+            self._set_state("Confirm")
+        elif status != "cancelled":
+            self._set_state("Report")
+            if self.engine.name == "realtime" and self.engine.info()["connected"]:
+                return      # "확인해 볼게요" 뒤에 도구 호출이 이어질 수 있다. 응답이 끝나는 llm 이벤트를 기다린다
+            if not e.get("text") or not self.engine.speaking:
+                self._set_state("Idle")
+
+    def _finish_report(self) -> None:
+        if self.engine.speaking:
+            threading.Thread(target=self._idle_when_quiet, name="web-quiet", daemon=True).start()
+        else:
+            self._set_state("Idle")
+
+    def _idle_when_quiet(self) -> None:
+        """Realtime 응답은 끝나는 이벤트가 없어 스피커가 조용해질 때를 기다린다."""
+        while self.state == "Report" and self.engine.speaking:
+            time.sleep(0.1)
+        if self.state == "Report":
+            self._set_state("Idle")
 
     # ---- 화면에서 오는 것 -------------------------------------------------------
     async def handle(self, m: dict) -> None:
         typ = m.get("type")
         if typ == "command":
-            self.command(str(m.get("text") or "")[:300])
+            await asyncio.to_thread(self.command, str(m.get("text") or "")[:300])
         elif typ == "ptt":
-            self.ptt(bool(m.get("down")), str(m.get("text") or ""))
+            self.ptt(bool(m.get("down")))
         elif typ == "stop":
-            self.stop(str(m.get("source") or "screen"))
+            await asyncio.to_thread(self.stop, str(m.get("source") or "screen"))
         elif typ == "release":
             await asyncio.to_thread(self.release)
         elif typ == "persona":
             name = str(m.get("name") or "")
             if name in PERSONAS:
-                await asyncio.to_thread(self.agent.set_persona, name)
+                await asyncio.to_thread(self.engine.set_persona, name)
         elif typ == "camera":
             await asyncio.to_thread(self.set_camera, bool(m.get("top")))
         elif typ == "reset":
@@ -252,68 +264,75 @@ class Console:
         text = text.strip()
         if not text:
             return
-        if STOP_RE.search(text.replace(" ", "")):
-            self.events({**ScreenText(text).to_event(), "stop_word": STOP_RE.search(text.replace(" ", "")).group()})
+        word = STOP_RE.search(text.replace(" ", ""))
+        if word:
+            self.events({**ScreenText(text).to_event(), "stop_word": word.group()})
             self.stop("screen")
-            return
-        if self.estopped:
-            self.events(ScreenText(text).to_event())
-            self._reject_estopped()
-            return
-        self.runner.on_transcript(ScreenText(text))
+        elif self.estopped:
+            self.reject(ScreenText(text).to_event())
+        else:
+            self.engine.submit(ScreenText(text))
 
-    def ptt(self, down: bool, text: str = "") -> None:
-        if self.listener is not None and self.args.ptt:
-            if self.estopped:
-                return
-            if down:
-                self.listener.begin_utterance()
-                self._set_state("Listening")
-            else:
-                self.listener.end_utterance()
-        elif not down and text:
-            # 마이크를 안 쓰는 모드에서는 입력창 문장을 말한 것으로 처리
-            self.command(text)
+    def ptt(self, down: bool) -> None:
+        if not (self.args.ptt and self.args.voice) or self.estopped:
+            return
+        self.engine.ptt(down)
+        if down:
+            self._set_state("Listening")
 
     def stop(self, source: str = "screen") -> None:
-        self.runner.stop(source=source)
+        self.engine.stop(source)
 
     def release(self) -> None:
+        """정지 해제. 진행 중이던 동작이 끝났고 점검이 통과해야 풀린다."""
         if not self.estopped:
             return
-        self.estopped = False
-        self.events({"type": "estop_release"})
-        self._set_state("SelfCheck")
-        check = getattr(self.robot, "self_check", None)    # 실제 로봇 모듈이 제공하면 쓴다
-        result = check() if callable(check) else {"ok": True, "joints": 6}
+        self._show_state("SelfCheck")
+        if not self.guard.wait_done(3.0):
+            result = {"ok": False, "error": "아직 멈추는 중입니다. 잠시 뒤 다시 눌러 주세요."}
+        else:
+            check = getattr(self.robot, "self_check", None)    # 실제 로봇 모듈이 제공하면 쓴다
+            result = check() if callable(check) else {"ok": True, "joints": 6}
+        if result.get("ok"):
+            self.estopped = False
+            self.events({"type": "estop_release"})
         self.events({"type": "selfcheck", **result, "capabilities": sorted(self.robot.capabilities)})
-        self._arm(*HOME_MM, gripper=1.0)
-        self._set_state("Idle")
+        self._show_state("EStop" if self.estopped else "Idle")
 
     def set_camera(self, top: bool) -> None:
+        """카메라 분리 흉내. 실제 로봇에 없는 능력을 화면에서 켤 수는 없다."""
+        if not self.is_mock:
+            return
         caps = set(self.robot.capabilities)
-        if top:
-            caps.add("vision.top")
-        else:
-            caps.discard("vision.top")
+        (caps.add if top else caps.discard)("vision.top")
         self.robot.capabilities = caps
-        self.agent.new_session()       # 도구 목록이 바뀌므로 대화를 새로 시작
-        self.events({"type": "toolbox", "capabilities": sorted(caps),
-                     "tools": [t.name for t in build_tools(caps)]})
+        self.engine.refresh_tools()
+        self.events({"type": "toolbox", "capabilities": sorted(caps), "tools": self._tool_names()})
 
     def reset_world(self) -> None:
-        if isinstance(self.robot, MockRobot):
-            self.robot.objects = {o.id: o for o in copy.deepcopy(DEFAULT_WORLD)}
-        self.agent.new_session()
-        self._arm(*HOME_MM, gripper=1.0)
+        if not self.is_mock or self.guard.busy:
+            return
+        self.robot.objects = {o.id: o for o in copy.deepcopy(DEFAULT_WORLD)}
+        self.engine.refresh_tools()
+        self._arm(*self.layout["home"], gripper=1.0)
         self.publish_world()
 
     # ---- 화면 상태 --------------------------------------------------------------
+    def _tool_names(self) -> list[str]:
+        return [t.name for t in build_tools(self.robot.capabilities)]
+
     def snapshot(self, history: list[dict]) -> dict:
-        return {"type": "snapshot", "t": _now(), "persona": self.agent.persona,
-                "capabilities": sorted(self.robot.capabilities), "objects": self.world(),
-                "estop": self.estopped, "state": self.state, "ptt": bool(self.args.ptt and self.args.voice),
-                "voice": bool(self.args.voice), "history": history}
+        return {"type": "snapshot", "t": _now(), "persona": self.engine.persona, "personas": list(PERSONAS),
+                "capabilities": sorted(self.robot.capabilities), "tools": self._tool_names(),
+                "objects": self.world(), "layout": self.layout, "robot": self.robot_info(),
+                "engine": self.engine.info(), "estop": self.estopped, "state": self.state,
+                "ptt": bool(self.args.ptt and self.args.voice), "voice": bool(self.args.voice), "history": history}
+
+    def robot_info(self) -> dict:
+        if self.is_mock:
+            return {"mock": True, "label": "가상 작업대", "port": None}
+        cfg = getattr(self.robot, "cfg", None)
+        return {"mock": False, "label": "SO-101", "port": getattr(cfg, "follower_port", None)}
 
     def world(self) -> list[dict]:
         """작업대 물체. 로봇 모듈이 world()를 주면 그대로 쓰고, MockRobot이면 칸 위치를 계산해 그린다."""
@@ -323,13 +342,14 @@ class Console:
         objects = getattr(self.robot, "objects", None)
         if not isinstance(objects, dict):
             return []
+        slots = self.layout["slots"]
         out, fill = [], {}
         for o in list(objects.values()):
             x, y = o.x_mm, o.y_mm
-            if o.slot in SLOT_MM:
+            if o.slot in slots:
                 n = fill.get(o.slot, 0)
                 fill[o.slot] = n + 1
-                (sx, sy), (dx, dy) = SLOT_MM[o.slot], SLOT_OFF[n % len(SLOT_OFF)]
+                (sx, sy), (dx, dy) = slots[o.slot], SLOT_OFF[n % len(SLOT_OFF)]
                 x, y = sx + dx, sy + dy
             out.append({"id": o.id, "name": o.name, "kind": o.kind, "color": o.color, "x": x, "y": y, "slot": o.slot})
         return out
@@ -340,44 +360,76 @@ class Console:
         except RuntimeError:        # 명령 처리 스레드가 물체 목록을 바꾸는 중이면 다음 기회에
             pass
 
+    def publish_engine(self) -> None:
+        # 만드는 도중(__init__)에 온 이벤트면 아직 엔진이 없다
+        if getattr(self, "engine", None) is not None:
+            self.hub.publish({"type": "engine", **self.engine.info()})
+
     def _set_state(self, s: str) -> None:
-        if self.estopped and s != "EStop":
+        if (self.estopped and s != "EStop") or s == self.state:
             return
-        if s == self.state:
-            return
+        self._show_state(s)
+
+    def _show_state(self, s: str) -> None:
         self.state = s
         self.hub.publish({"type": "state", "state": s})
 
-    def _reject_estopped(self) -> None:
-        self.events({"type": "agent_reply", "status": "rejected", "options": [], "latency_s": 0,
-                     "text": "비상 정지 중이에요. 정지를 해제한 뒤 다시 말씀해 주세요."})
-
-    def _arm(self, x: float, y: float, gripper: float = 1.0) -> None:
-        self.hub.publish({"type": "joints", "x_mm": x, "y_mm": y, "gripper": gripper})
+    def _arm(self, x: float, y: float, gripper: float = 1.0, hold: str | None = None) -> None:
+        self.hub.publish({"type": "joints", "x_mm": x, "y_mm": y, "gripper": gripper, "hold": hold})
 
     def _aim(self, name: str, args: dict) -> None:
         """도구 인자로 집게가 갈 곳을 짐작해 화면에 보낸다. 로봇 모듈이 실제 관절값을 주면 그걸로 바꾼다."""
-        objs = {o["id"]: o for o in self.world()}
-        target = objs.get(args.get("target_id"))
-        if target is not None:
-            self._arm(target["x"], target["y"], 1.0)
-            self._arm(target["x"], target["y"], 0.0)
+        slots, pad, home = self.layout["slots"], self.layout["pad"], self.layout["home"]
+        m = re.search(r"([1-9])번칸", str(args.get("place") or "").replace(" ", ""))
+        dest = slots.get(f"{m.group(1)}번 칸") if m else None
+        start, hold = None, None
+        if name in ("pick_and_place", "hand_over", "push"):
+            target = next((o for o in self.world() if o["id"] == args.get("target_id")), None)
+            if target is not None:
+                start, hold = (target["x"], target["y"]), target["id"]
             if name == "hand_over":
-                self._arm(*PAD_MM, gripper=0.0)
-            elif name == "pick_and_place" and args.get("place") in SLOT_MM:
-                self._arm(*SLOT_MM[args["place"]], gripper=0.0)
+                dest = pad
         elif name == "pick_from_slot":
-            self._arm(*SLOT_MM.get(f"{args.get('slot')}번 칸", HOME_MM), gripper=0.0)
-            self._arm(*PAD_MM, gripper=0.0)
+            start = slots.get(f"{args.get('slot')}번 칸")
+            dest = dest or pad
+        if start is not None:
+            self._arm(*start, gripper=1.0)
+            if name != "push":
+                self._arm(*start, gripper=0.0, hold=hold)
+                if dest is not None:
+                    self._arm(*dest, gripper=0.0, hold=hold)
+                    self._arm(*dest, gripper=1.0)
         elif name == "tidy_up":
-            for slot in SLOT_MM.values():
+            for slot in slots.values():
                 self._arm(*slot, gripper=0.5)
         elif name == "gesture":
-            self._arm(230, 0, 1.0)
-            self._arm(230, 60, 1.0)
-            self._arm(230, -60, 1.0)
+            for dy in (0, 60, -60, 0):
+                self._arm(230, dy, 1.0)
         elif name == "go_home":
-            self._arm(*HOME_MM, gripper=1.0)
+            self._arm(*home, gripper=1.0)
+
+
+def work_layout(robot) -> dict:
+    """칸, 건네기 패드, 대기 위치 (mm). 실제 로봇이면 자세표에서 읽어 실제 배치대로 그린다."""
+    default = {"slots": dict(SLOT_MM), "pad": PAD_MM, "home": HOME_MM}
+    poses, arm = getattr(robot, "poses", None), getattr(robot, "arm", None)
+    if poses is None or arm is None:
+        return default
+    try:
+        from app.robot.poses import joints
+
+        def tip(frame) -> tuple[float, float]:
+            p = arm.kin.pose(joints(frame))
+            return round(p["x"], 1), round(p["y"], 1)
+
+        def at(s) -> tuple[float, float]:
+            return (s.xyz[0], s.xyz[1]) if s.xyz else tip(s.grasp)
+
+        return {"slots": {f"{n}번 칸": at(s) for n, s in sorted(poses.slots.items())},
+                "pad": at(poses.handover), "home": tip(poses.home)}
+    except Exception:  # noqa: BLE001 - 그림 때문에 실행이 막히면 안 된다
+        log.exception("자세표에서 배치를 읽지 못해 기본 배치로 그립니다")
+        return default
 
 
 def create_app(console: Console) -> FastAPI:
@@ -394,12 +446,26 @@ def create_app(console: Console) -> FastAPI:
 
     app = FastAPI(title="SO-101 상태 화면", lifespan=lifespan)
 
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.middleware("http")
+    async def no_cache(request, call_next):
+        response = await call_next(request)
+        if not request.url.path.startswith("/static/fonts/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.get("/")
     async def index():
-        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
+        return FileResponse(STATIC / "index.html")
 
     @app.websocket("/ws/events")
     async def ws_events(ws: WebSocket):
+        # 다른 웹사이트가 이 PC의 로봇을 조작하지 못하게, 이 서버가 준 화면만 받는다
+        origin = ws.headers.get("origin")
+        if origin and urlsplit(origin).netloc != ws.headers.get("host"):
+            await ws.close(code=1008)
+            return
         await ws.accept()
         q, history = hub.subscribe()
 
